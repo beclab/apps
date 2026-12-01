@@ -1,0 +1,69 @@
+metadata:
+  description: "Una plantilla para ejecutar un modelo de lenguaje en local con Strata"
+  title: Base del motor Strata
+
+spec:
+  upgradeDescription: |
+    El motor Strata se ha actualizado a la versión 0.2.23.
+
+    [Notas de la versión 0.2.23 de Strata](https://github.com/Niko1221/Strata/releases/tag/v0.2.23)
+  fullDescription: |
+    **Antes de empezar**
+
+    Clona esta plantilla para ejecutar un modelo de lenguaje compatible en tu GPU NVIDIA. Selecciona los archivos y asigna al modelo un nombre público que los clientes puedan usar en solicitudes a la API compatible con OpenAI.
+
+    **Motores compatibles**
+
+    La familia identificada en los archivos determina cuál de los tres motores se inicia.
+
+    - `strata-engine` — Qwen3.8-Flash-Next (`qwen`, `coder`, `swift`, `unsloth`, `gyro`, `nvfp4`), Qwen3.6-35B-A3B (`qwen36`).
+    - `strata-hy4` — Hy4 Flash (`SQ-64`, `SQ-96`, `SQ-128`).
+    - `strata-inkling` — Inkling-2-Mini (`SQ-10`, `SQ-15`, `SQ-20`, Unsloth GGUF, `UD-Q4_K_XL`).
+
+    **Variables de entorno**
+
+    - `MODEL_SOURCE` — `hf://<repo> --include <file>`. Incluye los archivos de una sola variante. Repite el origen para cada archivo, incluido el proyector visual, y separa las entradas con comas sin espacios. Añade `--revision <sha>` a cada entrada para fijar una revisión. Si usas un repositorio espejo, configura `strata.family` y `strata.model` en `values.yaml`.
+    - `MODEL_NAME` — Nombre público del modelo para las solicitudes a la API. `hy4-flash-sq-96`, `qwen3.8-flash-next-ud-iq4_xs`.
+    - `MODEL_MODE` — `chat`.
+    - `MODEL_SUPPORTS` — Vision / Tools / Thinking / None. Selecciona las capacidades del modelo. Elige solo None si no corresponde ninguna. Vision activa el procesamiento de imágenes y requiere el archivo de visión correspondiente en Hy4 Flash e Inkling-2-Mini. `*-Vision.strata`.
+    - `ENGINE_ARGS` — `--context 131072 --kv int8 --parallel 1`. Ejemplo de contexto y paralelismo. Las opciones que reconoce `setup.py` se envían a ese programa. Las demás sobrescriben los ajustes del motor. Después de `--` van directamente al motor. `--max-context` / `--ctx` equivalen a `--context`. El chart gestiona la familia, el modelo, los archivos, el host, el puerto, la GPU y la visión. `--draft off|mtp|dflash2|dfly2|dspark`.
+    - `LOG_LEVEL` — `debug`, `info`, `warn`, `error`.
+    - `STRATA_REQUIRED_GPU_MEMORY` — Cuota de memoria de vídeo de `1Gi`–`23Gi`. Los tres ejemplos son equivalentes. `8Gi` = `8192` = `8192Mi`.
+    - `STRATA_MEMORY_LIMIT` — Límite de RAM de `2Gi`–`84Gi` para los pesos, la caché KV y el motor. La reserva es de `2Gi`.
+    - `STRATA_CPU_LIMIT` — Límite de 1 a 20 núcleos con una reserva de `200m`. Guardar un ajuste de recursos reinicia el motor.
+
+    **Ejemplos de modelos**
+
+    - Hy4 Flash SQ-96 — `strata-engine/Hy4-Flash-Strata`: `Hy4-Flash-SQ-96.strata`, `Hy4-Flash-Engram-Q8.strata`. Pesos y tabla Engram. Para usar visión, añade también el archivo de visión.
+
+    `hf://strata-engine/Hy4-Flash-Strata --include Hy4-Flash-SQ-96.strata,hf://strata-engine/Hy4-Flash-Strata --include Hy4-Flash-Engram-Q8.strata`
+
+    - Inkling-2-Mini SQ-20 — `strata-engine/Inkling-2-Mini-Strata`: `Inkling-2-Mini-SQ-20.strata`. Archivo de pesos reconocido para esta variante.
+    - Qwen3.8-Flash-Next UD-IQ4_XS-v31 — `unsloth/Qwen3.8-Flash-Next-GGUF`: `UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-0000N-of-00004.gguf`. Incluye los cuatro fragmentos. Sustituye `N` por los números del 1 al 4.
+    - Qwen3.8-Flash-Next NVFP4 — Selecciona todo el repositorio del modelo. Se conserva su estructura de directorios.
+
+    **Proceso de inicio**
+
+    `llm-init` descarga los archivos de `MODEL_SOURCE` en la caché compartida de Hugging Face. Cuando están listos, Strata los enlaza en su directorio de trabajo. `setup.py` los valida, prepara el tokenizador y los paquetes, y escribe la configuración del motor. Los componentes comparten el estado mediante Common.
+
+    **Decodificación especulativa**
+
+    - Qwen3.8-Flash-Next — La configuración elige MTP o DFlash2. `--draft dflash2` solicita el paquete DFlash2.
+    - Hy4 Flash usa DFly2 por defecto. Para Inkling-2-Mini, esta plantilla solicita DSpark por defecto. `--draft off` desactiva la decodificación especulativa.
+
+    **Componentes y acceso**
+
+    - **Strata** (8080) — Ejecuta el modelo. La interfaz se puede abrir mientras se cargan los pesos.
+    - **llm-init** (8090) — Muestra el progreso y reenvía las solicitudes de la API compatible con OpenAI a Strata.
+
+    **Acelerador**
+
+    Utiliza NVIDIA CUDA. Configura la cuota de memoria de vídeo con `STRATA_REQUIRED_GPU_MEMORY`. `docker.io/beclab/niko1221-strata:0.2.23-cuda13`.
+
+    **Almacenamiento**
+
+    Los pesos se guardan en `appCommon/huggingface` y se montan en modo de solo lectura en `/cache/hf/hub`. Cada clon escribe sus archivos preparados en `appCommon/huggingface/strata-data/<release>`. Al cambiar de imagen, se conservan las descargas y se preparan de nuevo los paquetes.
+
+    **Asignación de recursos**
+
+    Ajusta la RAM y la memoria de vídeo al modelo antes de iniciarlo. `setup.py` planifica la memoria según los límites del contenedor y el número de hilos depende del límite de CPU.

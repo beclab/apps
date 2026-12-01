@@ -1,0 +1,69 @@
+metadata:
+  description: "Strataで言語モデルをローカル実行するためのテンプレート"
+  title: Strataエンジンベース
+
+spec:
+  upgradeDescription: |
+    Strataエンジンを0.2.23に更新しました。
+
+    [Strata 0.2.23のリリースノート](https://github.com/Niko1221/Strata/releases/tag/v0.2.23)
+  fullDescription: |
+    **使用前の準備**
+
+    このテンプレートを複製すると、対応する言語モデルをNVIDIA GPUで実行できます。モデルファイルを選び、OpenAI互換APIのリクエストで指定する公開モデル名を設定します。
+
+    **対応エンジン**
+
+    ファイルから識別したモデルファミリーに応じて、次の3つのエンジンのいずれかが起動します。
+
+    - `strata-engine` — Qwen3.8-Flash-Next (`qwen`, `coder`, `swift`, `unsloth`, `gyro`, `nvfp4`), Qwen3.6-35B-A3B (`qwen36`).
+    - `strata-hy4` — Hy4 Flash (`SQ-64`, `SQ-96`, `SQ-128`).
+    - `strata-inkling` — Inkling-2-Mini (`SQ-10`, `SQ-15`, `SQ-20`, Unsloth GGUF, `UD-Q4_K_XL`).
+
+    **環境変数の設定**
+
+    - `MODEL_SOURCE` — `hf://<repo> --include <file>`. 同じビルドのファイルを指定します。画像用プロジェクターを含め、ファイルごとに取得元を記述し、空白を挟まずにコンマで連結します。リビジョンを固定するには各項目に`--revision <sha>`を追加します。ミラーを使う場合は`values.yaml`の`strata.family`と`strata.model`を設定します。
+    - `MODEL_NAME` — APIの呼び出しで指定する公開モデル名です。 `hy4-flash-sq-96`, `qwen3.8-flash-next-ud-iq4_xs`.
+    - `MODEL_MODE` — `chat`.
+    - `MODEL_SUPPORTS` — Vision / Tools / Thinking / None. モデルが対応する機能を選びます。該当する機能がなければNoneだけを選びます。Visionは画像処理を有効にします。Hy4 FlashとInkling-2-Miniでは対応する画像用ファイルも必要です。 `*-Vision.strata`.
+    - `ENGINE_ARGS` — `--context 131072 --kv int8 --parallel 1`. コンテキスト長と並列数の設定例です。`setup.py`が認識するオプションはそのプログラムに渡され、その他はエンジンの設定を上書きします。`--`以降は直接エンジンに渡されます。`--max-context` / `--ctx`は`--context`の別名です。ファミリー、モデル、ファイル、ホスト、ポート、GPU、画像処理はチャートが管理します。 `--draft off|mtp|dflash2|dfly2|dspark`.
+    - `LOG_LEVEL` — `debug`, `info`, `warn`, `error`.
+    - `STRATA_REQUIRED_GPU_MEMORY` — GPUメモリの割り当て範囲は`1Gi`–`23Gi`です。3つの記入例は同じ容量を表します。 `8Gi` = `8192` = `8192Mi`.
+    - `STRATA_MEMORY_LIMIT` — 重み、KVキャッシュ、実行時のメモリを含め、`2Gi`–`84Gi`の範囲で上限を設定します。予約量は`2Gi`です。
+    - `STRATA_CPU_LIMIT` — 上限は1～20コアで、予約量は`200m`です。リソース設定を保存するとエンジンが再起動します。
+
+    **モデルの設定例**
+
+    - Hy4 Flash SQ-96 — `strata-engine/Hy4-Flash-Strata`: `Hy4-Flash-SQ-96.strata`, `Hy4-Flash-Engram-Q8.strata`. 重みとEngramテーブルを指定します。画像処理には画像用ファイルも追加します。
+
+    `hf://strata-engine/Hy4-Flash-Strata --include Hy4-Flash-SQ-96.strata,hf://strata-engine/Hy4-Flash-Strata --include Hy4-Flash-Engram-Q8.strata`
+
+    - Inkling-2-Mini SQ-20 — `strata-engine/Inkling-2-Mini-Strata`: `Inkling-2-Mini-SQ-20.strata`. このビルドで認識される重みファイルです。
+    - Qwen3.8-Flash-Next UD-IQ4_XS-v31 — `unsloth/Qwen3.8-Flash-Next-GGUF`: `UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-0000N-of-00004.gguf`. 4個すべての分割ファイルを指定し、`N`を1から4の数字に置き換えます。
+    - Qwen3.8-Flash-Next NVFP4 — モデルのリポジトリ全体を指定します。ディレクトリ構成は維持されます。
+
+    **起動の流れ**
+
+    `llm-init`が`MODEL_SOURCE`で指定したファイルをHugging Faceの共有キャッシュにダウンロードします。完了後、Strataがファイルを作業ディレクトリにリンクします。`setup.py`がファイルを検証してトークナイザーとパックを準備し、エンジンの設定を書き出します。両コンポーネントはCommonを通じて状態を共有します。
+
+    **投機的デコード**
+
+    - Qwen3.8-Flash-Next — セットアップがMTPまたはDFlash2を選びます。`--draft dflash2`でDFlash2パックを指定できます。
+    - Hy4 Flashの既定はDFly2です。Inkling-2-Miniではこのテンプレートが既定でDSparkを指定します。`--draft off`で投機的デコードを無効にできます。
+
+    **コンポーネントと接続先**
+
+    - **Strata** (8080) — モデルを実行します。重みの読み込み中でも画面を開けます。
+    - **llm-init** (8090) — ダウンロードの進捗を表示し、OpenAI互換APIのリクエストをStrataに転送します。
+
+    **アクセラレーター**
+
+    NVIDIA CUDAを使用します。`STRATA_REQUIRED_GPU_MEMORY`でGPUメモリを割り当てます。 `docker.io/beclab/niko1221-strata:0.2.23-cuda13`.
+
+    **モデルの保存先**
+
+    重みは`appCommon/huggingface`に保存され、`/cache/hf/hub`に読み取り専用でマウントされます。各クローンの準備済みファイルは`appCommon/huggingface/strata-data/<release>`に保存されます。イメージを変更すると、ダウンロード済みファイルを保持したままパックを再準備します。
+
+    **リソースの設定**
+
+    起動前にモデルに合わせてシステムメモリとGPUメモリを割り当てます。`setup.py`はコンテナの上限からメモリ使用量を計画し、CPUスレッド数はCPUの上限に従います。

@@ -1,0 +1,70 @@
+metadata:
+  description: "使用 Strata 在本地运行语言模型的模板"
+  title: Strata 引擎基座
+
+spec:
+  upgradeDescription: |
+    Strata 引擎已升级至 0.2.23。
+
+    [Strata 0.2.23 上游发布说明](https://github.com/Niko1221/Strata/releases/tag/v0.2.23)
+  fullDescription: |
+    **使用前须知**
+
+    克隆此模板，即可在 NVIDIA GPU 上本地运行兼容的语言模型。选择模型文件并设置对外使用的模型名，客户端可用此名称通过 OpenAI 兼容 API 调用模型。
+
+    **支持的引擎**
+
+    官方镜像带有三个引擎程序，由 `MODEL_SOURCE` 对应的模型家族决定运行哪一个。
+    - `strata-engine`：`qwen`、`coder`、`swift`、`unsloth`、`gyro`、`nvfp4`（Qwen3.8-Flash-Next）以及 `qwen36`（Qwen3.6-35B-A3B）。
+    - `strata-hy4`：`hy4-flash`（Hy4 Flash，版本 `SQ-64`、`SQ-96`、`SQ-128`）。
+    - `strata-inkling`：`inkling-2-mini`（版本 `SQ-10`、`SQ-15`、`SQ-20`，以及 `UD-Q4_K_XL` 等 Unsloth GGUF 版本）。
+
+    **环境变量设置指南**
+
+    - `MODEL_SOURCE`：`hf://<仓库> --include <文件>`。要下载的文件。一个版本有多个文件时，重复填写来源，各段之间用逗号分隔，逗号两侧不留空格。列出的每个文件都会交给 setup.py，包括来自其他仓库的文件（例如视觉投影器）。Chart 按官方仓库中的模型文件识别 setup.py 的家族和版本，所以只列一个版本的文件。使用镜像仓库时，在 values.yaml 中设置 `strata.family` 和 `strata.model`。固定快照时，每一段都加上 `--revision <sha>`。
+    - `MODEL_NAME`：对外的模型名，也是 OpenAI 别名，例如 `hy4-flash-sq-96` 或 `qwen3.8-flash-next-ud-iq4_xs`。
+    - `MODEL_MODE`：`chat`。
+    - `MODEL_SUPPORTS`：Vision / Tools / Thinking / None。选择 Vision 时，引擎会打开图像理解；Hy4-Flash 和 Inkling-2-Mini 此时需要在 `MODEL_SOURCE` 中包含对应的 `*-Vision.strata` 文件。
+    - `ENGINE_ARGS`：额外参数，例如 `--context 131072 --kv int8 --parallel 1`。setup.py 声明过的参数交给 setup.py；其他参数（如 `--vram-experts-gb 12`、`--spec-k 4`）交给引擎，并覆盖 setup 写入的值。单独的 `--` 之后的参数一律交给引擎。`--max-context` 和 `--ctx` 等同于 `--context`。`--draft off|mtp|dflash2|dfly2|dspark` 用来选择草稿模型。不要填写 `--family`、`--model`、`--gguf-dir`、`--models-dir`、`--host`、`--port`、`--gpu`、`--vision`，这些由 Chart 管理。
+    - `LOG_LEVEL`：`debug`、`info`、`warn` 或 `error`。
+    - `STRATA_REQUIRED_GPU_MEMORY`：显存配额为 `1Gi` 至 `23Gi`。以下三种写法等价： `8Gi`、`8192` 或 `8192Mi`。换算成 MiB 后写入 `nvidia.com/gpumem`。
+    - `STRATA_MEMORY_LIMIT`：容器内存上限，`2Gi` 到 `84Gi`。内存请求固定为 `2Gi`。上限要能放下模型、KV 缓存和运行开销。
+    - `STRATA_CPU_LIMIT`：引擎的 CPU 上限，1 到 20 核。CPU 请求固定为 200m。保存资源设置后会重新拉起引擎。
+
+    **示例**
+
+    - Hy4 Flash SQ-96（`hy4-flash` / `SQ-96`）：`MODEL_SOURCE` 包含 `strata-engine/Hy4-Flash-Strata` 中的 `Hy4-Flash-SQ-96.strata` 和 `Hy4-Flash-Engram-Q8.strata`。
+
+    `hf://strata-engine/Hy4-Flash-Strata --include Hy4-Flash-SQ-96.strata,hf://strata-engine/Hy4-Flash-Strata --include Hy4-Flash-Engram-Q8.strata`
+
+    - Inkling-2-Mini SQ-20（`inkling-2-mini` / `SQ-20`）：`MODEL_SOURCE` 包含 `strata-engine/Inkling-2-Mini-Strata` 中的 `Inkling-2-Mini-SQ-20.strata`。
+    - Qwen3.8-Flash-Next UD-IQ4_XS-v31（`unsloth` / `UD-IQ4_XS-v31`）：`MODEL_SOURCE` 包含 `unsloth/Qwen3.8-Flash-Next-GGUF` 中的四个 `UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-0000N-of-00004.gguf` 分片（将 `N` 依次替换为 1 至 4）。
+    - Qwen3.8-Flash-Next NVFP4（`nvfp4` / `NVFP4`）：`MODEL_SOURCE` 下载整个 pack 仓库，文件保持仓库原有的目录结构。
+
+    **工作方式**
+
+    `llm-init` 按 `MODEL_SOURCE` 把文件下载到共享的 Hugging Face 缓存，并写好就绪标记。Strata 容器等到标记后，把下载的文件链接到自己的数据目录，再按这些文件所属的家族和版本运行 `setup.py`。setup.py 校验文件，准备分词器和 pack，并为对应引擎写出运行配置。两个容器通过 Common 共享运行状态，可以跑在不同节点上。
+
+    **草稿模型**
+
+    - Qwen3.8-Flash-Next 各家族：setup.py 在 MTP 和 DFlash2 之间选择。`--draft dflash2` 会下载 DFlash2 pack，而不是约 5 GB 的 MTP 层。
+    - Hy4-Flash：默认开启 DFly2，`--draft off` 关闭。
+    - Inkling-2-Mini：本模板默认请求使用 DSpark，`--draft off` 关闭。
+
+    **组件**
+
+    - **Strata**（端口 8080）：运行模型。Strata UI 入口打开这个端口，不等待权重加载完成。
+    - **llm-init**（端口 8090）：下载模型、显示进度，并提供兼容 OpenAI 的 API，转发到 Strata。
+
+    **加速器**
+
+    仅 NVIDIA CUDA，镜像为 `docker.io/beclab/niko1221-strata:0.2.23-cuda13`。用 `STRATA_REQUIRED_GPU_MEMORY` 设置显存配额。
+
+    **模型存放**
+
+    权重在 `appCommon/huggingface`，引擎里以只读方式挂到 `/cache/hf/hub`。每个克隆的 setup 输出写在 `appCommon/huggingface/strata-data/<release>`。更换镜像后，已下载的草稿模型会保留，pack 会重新准备。
+
+    **资源提示**
+
+    - 使用前按模型调高内存和显存。大型模型无法在 Chart 的默认小配额上启动。
+    - setup.py 按这个容器的限制规划内存，引擎的 CPU 线程池跟随 CPU 上限。
