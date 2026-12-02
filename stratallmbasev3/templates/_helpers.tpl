@@ -61,8 +61,7 @@
        MODEL_SOURCE names in the official repositories (setup.py's catalog).
        values.yaml strata.family / strata.model name the build for a source this
        table does not know, such as a mirror repository. Rule: repository, file
-       pattern (the build is group 1 or 2), family, and a fixed build when the
-       repository holds only one. */ -}}
+       pattern (the build is group 1 or 2), family, and an optional fixed build. */ -}}
 {{- define "strata.build" -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $s := .Values.strata | default dict -}}
@@ -77,8 +76,11 @@
       (list "Maximilian228/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Strata" `.*` "nvfp4" "NVFP4-NVIDIA")
       (list "nvidia/Qwen3.8-Flash-Next-FP4-Local" `.*` "nvfp4" "NVFP4-QAD")
       (list "unsloth/Qwen3.6-35B-A3B-MTP-GGUF" `^(?:.*/)?Qwen3\.6-35B-A3B-((?:UD-)?Q[0-9]_[A-Z0-9_]+)\.gguf$` "qwen36")
+      (list "ornith-ai/Ornith-1.5-35B-A3B-GGUF" `^(?:.*/)?Ornith-1\.5-35B-(Q[0-9]_[A-Z0-9_]+)\.gguf$` "ornith")
       (list "strata-engine/Hy4-Flash-Strata" `^(?:.*/)?Hy4-Flash-(SQ-[0-9]+)\.strata$` "hy4-flash")
       (list "strata-engine/Inkling-2-Mini-Strata" `^(?:.*/)?Inkling-2-Mini-(SQ-[0-9]+)\.strata$` "inkling-2-mini")
+      (list "strata-engine/Inkling-2-Mini-Strata" `^(?:.*/)?Inkling-2-Mini-SQv2-20\.strata$` "inkling-2-mini" "SQ-20")
+      (list "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF" `^(?:.*/)?Inkling-2-Mini-(GSQ-RCO-IQ3_S)\.gguf$` "inkling-2-mini")
       (list "unsloth/Inkling-2-Mini-GGUF" `^(?:.*/)?Inkling-2-Mini-(UD-[A-Z0-9_]+)\.gguf$` "inkling-2-mini") -}}
 {{- $source := $oe.MODEL_SOURCE | default "" | trim -}}
 {{- $found := dict -}}
@@ -153,14 +155,15 @@
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $builds := dict
       "qwen" (list "Q2_0" "IQ2_XS" "IQ3_XXS" "IQ3_S")
-      "swift" (list "Q2_0" "IQ2_XS" "IQ3_XXS" "IQ3_S")
+      "swift" (list "IQ2_XS" "IQ3_XXS" "IQ3_S")
       "coder" (list "IQ1_M")
       "unsloth" (list "UD-IQ4_XS" "UD-Q4_K_XL" "UD-Q5_K_XL" "UD-Q6_K_XL" "Q8_0" "UD-IQ1_M" "UD-Q2_0" "UD-IQ2_XS" "UD-Q2_K_XL" "UD-IQ3_XXS" "UD-Q3_K_XL" "UD-IQ4_XS-v31")
       "gyro" (list "Gyro-S" "Gyro-M")
       "nvfp4" (list "NVFP4" "NVFP4-NVIDIA" "NVFP4-QAD")
       "qwen36" (list "UD-Q4_K_XL" "UD-Q6_K_XL" "Q8_0")
+      "ornith" (list "Q4_K_M" "Q5_K_M" "Q6_K" "Q8_0")
       "hy4-flash" (list "SQ-64" "SQ-96" "SQ-128")
-      "inkling-2-mini" (list "SQ-20" "SQ-15" "SQ-10" "UD-Q8_K_XL" "UD-Q4_K_XL" "UD-Q4_K_M" "UD-IQ4_XS" "UD-Q3_K_XL" "UD-IQ3_XXS" "UD-Q2_K_XL" "UD-IQ2_XXS" "UD-IQ1_M" "UD-IQ1_S") -}}
+      "inkling-2-mini" (list "SQ-20" "SQ-15" "SQ-10" "GSQ-RCO-IQ3_S" "UD-Q8_K_XL" "UD-Q4_K_XL" "UD-Q4_K_M" "UD-IQ4_XS" "UD-Q3_K_XL" "UD-IQ3_XXS" "UD-Q2_K_XL" "UD-IQ2_XXS" "UD-IQ1_M" "UD-IQ1_S") -}}
 {{- $build := include "strata.build" . | fromJson -}}
 {{- $family := $build.family -}}
 {{- $model := $build.model -}}
