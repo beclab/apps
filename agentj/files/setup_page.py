@@ -265,6 +265,16 @@ class H(BaseHTTPRequestHandler):
             LOCK.release()
 
 
+def _no_dump() -> None:
+    """Non-dumpable: the fenced Agent (it shares this container's /proc) cannot retune or dump this process, which holds codes."""
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0)   # PR_SET_DUMPABLE = 4
+    except (OSError, AttributeError):
+        pass
+
+
 if __name__ == "__main__":
+    _no_dump()
     threading.Thread(target=_sync_loop, daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()

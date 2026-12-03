@@ -21,12 +21,15 @@ spec:
         # A new chart with changed scripts must restart the pod (a ConfigMap change alone does not).
         checksum/scripts: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
-      # A user-namespaced pod: root inside maps to an unprivileged host uid, and the container may mount a fresh /proc
-      # inside its own namespaces (procMount: Unmasked below). That is exactly what Agent J's fence (bubblewrap) needs
-      # to isolate the Agent from Agent J's keys — without privileged mode or any added capability.
+      # A user-namespaced pod: root inside maps to an unprivileged host uid, and Agent J's fence (bubblewrap) can create
+      # its own user and pid namespaces to isolate the Agent from Agent J's keys — without privileged mode or any added
+      # capability. The container's /proc keeps the platform's default masking, so the fence keeps that /proc instead of
+      # mounting a fresh one ("fence: shared-proc" in agentj doctor). It starts only after a self-check proves the Agent
+      # cannot read the environment, memory or files of a process outside, signal it, or reach Agent J's state; the
+      # command lines of processes outside stay visible to the Agent.
       # JuiceFS-backed Olares (fs_type jfs, a FUSE file system) is not known to support idmapped mounts (untested), so
-      # there the pod stays in the host user namespace: the fence cannot start and Agent J refuses to launch the Agent
-      # unfenced unless the owner approves that one launch with a passkey on the phone (never silently).
+      # there the pod stays in the host user namespace; if the fence cannot start there, Agent J refuses to launch the
+      # Agent unfenced unless the owner approves that one launch with a passkey on the phone (never silently).
       {{- if ne (.Values.fs_type | default "fs") "jfs" }}
       hostUsers: false
       {{- end }}
@@ -60,9 +63,6 @@ spec:
           readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
-          {{- if ne (.Values.fs_type | default "fs") "jfs" }}
-          procMount: Unmasked
-          {{- end }}
         env:
         - { name: HOME, value: /opt/data }
         - { name: TZ, value: Etc/UTC }

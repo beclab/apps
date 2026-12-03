@@ -7,6 +7,8 @@
 # No secret is ever written by this script or printed to the pod log.
 set -u
 umask 077
+# No core files: the fenced Agent shares this container's /proc (fence: shared-proc) and could ask a process to dump.
+ulimit -c 0
 OLA="$HOME/.agentj-olares"
 mkdir -p "$OLA" "$HOME/coding"
 # The image's system directories stay first, so nothing the Agent writes under $HOME can stand in for agentj, uv, opencode,
