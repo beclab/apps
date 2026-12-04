@@ -1,0 +1,64 @@
+metadata:
+  title: Base del motore llama.cpp
+  description: Base generica del motore llama.cpp. Scegliere qualsiasi modello GGUF in fase di installazione tramite variabili d'ambiente
+
+spec:
+  upgradeDescription: |
+    Chart 1.2.42 — aggiornamento di llama.cpp da `server-cuda13-b12352` a `server-cuda13-b12973` (621 commit upstream; llama.cpp 1.1.0).
+
+    **Modelli e supporto multimodale**
+    - Aggiunge Inkling 2 per testo e visione, Inkling 2 Mini, DSpark e DFlash2, incluso il passaggio diretto NVFP4. Aggiunge anche Qwen4, MiniMax-M3.1, MiniCPM5 MoE, Clef Omni, Apertus v1.5 (testo e visione), Amazon-FMR/Ergo, Zaya1 8B, Domyn Edge 4B e RAON-1-mini-preview.
+    - Migliora i grafi e la conversione di Qwen3-VL, Qwen3-Omni e Qwen4exp, le scale a blocchi FP8 di DeepSeek-V4, la conversione dei pesi degli esperti di GPT-OSS, l'elaborazione dei prompt multi-sequenza di Gemma 4 e il caricamento dei pesi LFM3 ripiegati con Hadamard.
+    - Aggiunge il TTS di Kokoro, Zonos3-mini, Fish Audio S2, YuE2, MiniMax Music 3, VoxCPM2 e Tiny-Voca, oltre alla modalità di riferimento di Qwen3-TTS. Aggiunge l'STT Higgs v3, VibeVoice-ASR e il full-duplex di Kyutai Hibiki. Drama 3 ottiene la clonazione della voce ed emette subito il primo frame audio in streaming. L'input video conserva le proporzioni dei pixel e la rotazione.
+
+    **CUDA, memoria e inferenza**
+    - Aggiunge la norma RMS in BF16, RoPE e SET_ROWS, e un secondo input BF16 per le moltiplicazioni di matrici. Fonde norma, moltiplicazione e M-RoPE, e aggiunge MMQ a poche righe per l'instradamento degli esperti e NVFP4, incluso il MoE su V100 e gli ID esperto duplicati. Flash Attention può usare un bias indicizzato e righe KV indirette. Le catene short conv, depth mix e loop controller di Inkling 2 sono fuse su CUDA.
+    - La precisione di accumulo FP16/BF16 viene scelta in base alla GPU NVIDIA. Le build non native includono SASS SM103 e viene corretta la compilazione MMQ DP4A di CUDA 13. La fusione matvec quantizzata è disattivata su Pascal. La cache degli esperti MoE può eseguire esperti selezionati su un altro backend.
+    - Corregge i NaN persistenti nello stato ricorrente, gli arresti di MUL_MAT_ID con un numero dispari di colonne, gli overflow degli offset di matrice, una lettura oltre la scala NVFP4 e gli avvii di ADD_ID oltre 65535 token. Le celle KV a finestra scorrevole condivise da più sequenze vengono riutilizzate quando ogni sequenza le ha mascherate.
+
+    **Server e API**
+    - Restituisce HTTP 400, invece di bloccarsi o restituire 500, quando il campionamento con grammatica è combinato con `ignore_eos` e quando `reasoning_effort` è un livello rifiutato dal modello di chat. `/v1/messages` conserva `output_config.effort` e ora include i tempi.
+    - Corregge ricerca e ripristino della cache dei prompt, svuota la cache degli slot quando cambia la configurazione LoRA globale e riutilizza le connessioni HTTP dopo le risposte in streaming. Corregge i prompt di trascrizione e lo stato di sospensione di `/v1/realtime`.
+    - Accetta un `tool_choice` con nome e `repetition_penalty` come alias di `repeat_penalty`. Lo schema JSON viene passato all'analisi della chat. I risultati degli strumenti MCP possono includere immagine e audio. Lo strumento shell integrato viene eseguito come un job tracciato. La modalità a modello singolo supporta `/models/sse`.
+    - I modelli di chat consentono chiamate agli strumenti durante il ragionamento per Gemma 4, Ministral 3, Kimi K2 Horizon e LFM2, e aggiungono i parser Inkling e Olala.
+
+    **Note per l'aggiornamento**
+    - Questa immagine resta su CUDA 13. Le note upstream indicano le librerie CUDA 13.5; verificare che il driver NVIDIA dell'host sia ancora compatibile. Sono fornite immagini Linux amd64 e arm64.
+    - La suddivisione dei tensori (`-sm tensor`) viene rifiutata per i modelli ripiegati con Hadamard, come Prism. Gli operatori senza un kernel BF16 rifiutano gli input BF16 su CPU e CUDA, quindi alcuni grafi usano un'altra via o non si caricano, invece di essere eseguiti con un kernel non adatto.
+    - La precisione di accumulo della moltiplicazione di matrici ora dipende dalla GPU, quindi i logit possono differire leggermente da b12352 a parità di pesi. Le richieste che impostano una grammatica insieme a `ignore_eos`, o un `reasoning_effort` che il modello non implementa, ora falliscono con 400. Controllare gli `ENGINE_ARGS` personalizzati prima dell'aggiornamento.
+
+    Sono modifiche del motore upstream. Le capacità specifiche di un modello richiedono pesi corrispondenti e una verifica in esecuzione. llm-init resta a `v1.5.0`.
+    Modifiche upstream complete: https://github.com/ggml-org/llama.cpp/compare/b12352...b12973
+
+  fullDescription: |
+    **NOTA IMPORTANTE**  
+    Questa app è un modello e non può essere usata da sola. Per usarla, impostare le variabili d'ambiente seguenti e collegare un modello specifico.
+
+    **Guida alle variabili d'ambiente**
+    - `MODEL_SOURCE`: `hf://<repo> --include <file>.gguf`. Origine da cui viene scaricato il modello. Per i file suddivisi, includere solo la prima parte. Per i modelli visione-linguaggio, aggiungere il proiettore con una virgola, ad esempio `hf://<repo> --include model.gguf,hf://<repo> --include mmproj-F16.gguf`.
+    - `MODEL_NAME`: `owner/repo:quant`. Nome del modello nel formato `owner/repo:quant`, ad esempio `unsloth/Qwen3.5-2B-GGUF:UD-Q4_K_XL`. Viene usato anche come alias OpenAI.
+    - `MODEL_MODE`: `chat` o `embedding`. Se si sceglie embedding, il chart aggiunge `--embedding` automaticamente.
+    - `MODEL_SUPPORTS`: opzioni di capacità del modello (Vision / Tools / Thinking / None). Scegliere ciò che il modello supporta. È obbligatorio.
+    - `ENGINE_ARGS`: `-c 8192 -ngl all -fa on`. Opzioni aggiuntive di llama.cpp, come `-c 8192 -ngl all -fa on`. Per usare tutta la GPU, aggiungere `-ngl all`. Si possono usare anche valori come `LLAMA_ARG_*=val`.
+    - `LOG_LEVEL`: `debug`, `info`, `warn` o `error`. Livello di log. Scegliere `debug`, `info`, `warn` o `error`.
+    - `LLAMACPP_REQUIRED_GPU_MEMORY`: `8Gi`, `8192` o `8192Mi`. Memoria necessaria al modello. Sono accettati valori come `8Gi`, `8192` o `8192Mi`. Su NVIDIA imposta `nvidia.com/gpumem` in MiB; su Spark imposta la memoria del pod.
+
+    **Come funziona**
+    Prima `llm-init` scarica il modello e lo prepara. Poi `llama.cpp` inizia a servirlo quando è pronto. Le due parti vengono eseguite separatamente, ma condividono file e informazioni sull'avanzamento.
+
+    **Componenti**
+    - **llama.cpp**: esegue il modello e risponde alle richieste API (porta 8081)
+    - **llm-init**: scarica il modello, mostra l'avanzamento e fornisce l'API OpenAI sulla porta 8090, inoltrata a `llamacpp`
+
+    **Modalità di accelerazione**
+    | Modalità       | Dispositivo       | Dettagli                                                           |
+    |----------------|-------------------|---------------------------------------------------------------------|
+    | `nvidia`       | GPU (CUDA)        | Impostare `LLAMACPP_REQUIRED_GPU_MEMORY`; usare `-ngl all` per usare tutta la GPU |
+    | `nvidia-gb10`  | GPU (Spark)       | Come sopra, ma la memoria è gestita dal pod                        |
+
+    **Archiviazione dei modelli**
+    Tutti i file dei modelli sono in una cartella condivisa in `appCommon/huggingface`, montata come `/cache/hf/hub`. Le app simili usano questa posizione per i modelli.
+
+    **Suggerimenti sulle risorse**
+    - CPU, RAM e GPU si configurano automaticamente in base al chart; le impostazioni del disco sono fisse.
+    - Per usare la GPU, impostare `-ngl all` in `ENGINE_ARGS`. Usare `-ngl all` per scaricare tutto il calcolo sulla GPU.

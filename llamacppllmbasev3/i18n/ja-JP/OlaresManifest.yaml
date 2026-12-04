@@ -1,0 +1,64 @@
+metadata:
+  title: llama.cppエンジンベース
+  description: 汎用llama.cppエンジン基盤。インストール時に環境変数で任意のGGUFモデルを選ぶ
+
+spec:
+  upgradeDescription: |
+    Chart 1.2.42 — llama.cppを`server-cuda13-b12352`から`server-cuda13-b12973`へ更新します（上流のコミット621件、llama.cpp 1.1.0）。
+
+    **モデルとマルチモーダル対応**
+    - テキストと画像のInkling 2、Inkling 2 Mini、DSpark、DFlash2を追加します。NVFP4のパススルーを含みます。Qwen4、MiniMax-M3.1、MiniCPM5 MoE、Clef Omni、Apertus v1.5（テキストと画像）、Amazon-FMR/Ergo、Zaya1 8B、Domyn Edge 4B、RAON-1-mini-previewも追加します。
+    - Qwen3-VL、Qwen3-Omni、Qwen4expのグラフと変換、DeepSeek-V4のFP8ブロックスケール、GPT-OSSのエキスパート重み変換、Gemma 4の複数シーケンス向けプロンプト処理、Hadamard折りたたみ済みLFM3重みの読み込みを改善します。
+    - Kokoro、Zonos3-mini、Fish Audio S2、YuE2、MiniMax Music 3、VoxCPM2、Tiny-VocaのTTSと、Qwen3-TTSの参照モードを追加します。Higgs v3 STT、VibeVoice-ASR、Kyutai Hibikiの全二重も追加します。Drama 3は音声クローンに対応し、最初のストリーミング音声フレームをすぐに出力します。動画入力はピクセルのアスペクト比と回転を保持します。
+
+    **CUDA、メモリ、推論**
+    - BF16のRMS norm、RoPE、SET_ROWSと、行列積の第2入力のBF16を追加します。norm、乗算、M-RoPEを融合し、エキスパートルーティングとNVFP4向けの少行MMQを追加します。V100上のMoEと重複するエキスパートIDを含みます。Flash Attentionはインデックス付きbiasと間接KV行を使えます。Inkling 2のshort conv、depth mix、loop controllerの連鎖はCUDA上で融合されます。
+    - FP16/BF16の累積精度はNVIDIA GPUごとに選びます。非ネイティブビルドにはSM103 SASSを含め、CUDA 13のDP4A MMQビルドを修正します。Pascalでは量子化matvec融合を無効にします。MoEエキスパートキャッシュは、別のバックエンドで選ばれたエキスパートを実行できます。
+    - 再帰状態に残るNaN、奇数列でのMUL_MAT_IDの中断、行列オフセットのオーバーフロー、NVFP4スケールの過剰読み取り、65535トークンを超えるADD_IDの起動を修正します。複数シーケンスが共有するスライディングウィンドウのKVセルは、すべてのシーケンスがマスクしたあと再利用されます。
+
+    **サーバーとAPI**
+    - 文法サンプリングと`ignore_eos`を同時に使う場合、および`reasoning_effort`がチャットテンプレートの拒否するレベルである場合は、クラッシュや500ではなくHTTP 400を返します。`/v1/messages`は`output_config.effort`を保持し、所要時間を含むようになります。
+    - プロンプトキャッシュの検索と復元を修正します。グローバルなLoRA設定が変わるとスロットキャッシュを消去し、ストリーミング応答のあとHTTP接続を再利用します。`/v1/realtime`の文字起こしプロンプトとスリープ処理を修正します。
+    - 名前付きの`tool_choice`を受け付け、`repetition_penalty`を`repeat_penalty`の別名として受け付けます。JSONスキーマはチャット解析に渡されます。MCPツールの結果には画像と音声を含められます。組み込みのシェルツールは追跡できるジョブとして実行されます。単一モデルモードは`/models/sse`に対応します。
+    - チャットテンプレートは、Gemma 4、Ministral 3、Kimi K2 Horizon、LFM2で推論中のツール呼び出しを許可し、InklingとOlalaのパーサーを追加します。
+
+    **アップグレード時の注意**
+    - このイメージはCUDA 13のままです。上流のリリースノートではCUDA 13.5ライブラリが示されています。ホストのNVIDIAドライバーが引き続き合うことを確認してください。Linux amd64とarm64のイメージをどちらも提供します。
+    - Hadamard折りたたみモデル（Prismなど）では、テンソル分割（`-sm tensor`）が拒否されます。BF16カーネルのない演算子は、CPUとCUDAでBF16入力を拒否します。そのため一部のグラフは、合わないカーネルで実行するのではなく、別の経路に戻るか読み込めません。
+    - 行列積の累積精度はGPUに依存するようになったため、同じ重みでもlogitsがb12352とわずかに異なることがあります。文法と`ignore_eos`を同時に設定するリクエスト、またはテンプレートが実装していない`reasoning_effort`は、400で失敗します。アップグレード前に独自の`ENGINE_ARGS`を確認してください。
+
+    これらは上流エンジンの変更です。モデル固有の能力には、対応する重みと実行時の確認が必要です。llm-initは`v1.5.0`のままです。
+    上流の変更全体: https://github.com/ggml-org/llama.cpp/compare/b12352...b12973
+
+  fullDescription: |
+    **重要**  
+    このアプリはテンプレートであり、単体では使えません。使うには、次の環境変数を設定して特定のモデルを接続します。
+
+    **環境変数の設定**
+    - `MODEL_SOURCE`: `hf://<repo> --include <file>.gguf`。モデルのダウンロード元です。分割ファイルでは最初の部分だけを含めます。視覚言語モデルでは、カンマでプロジェクタを追加します。例: `hf://<repo> --include model.gguf,hf://<repo> --include mmproj-F16.gguf`。
+    - `MODEL_NAME`: `owner/repo:quant`。`owner/repo:quant`形式のモデル名です。例: `unsloth/Qwen3.5-2B-GGUF:UD-Q4_K_XL`。OpenAIの別名としても使われます。
+    - `MODEL_MODE`: `chat`または`embedding`。embeddingを選ぶと、Chartが`--embedding`を自動で追加します。
+    - `MODEL_SUPPORTS`: モデルの能力オプション（Vision / Tools / Thinking / None）。モデルが対応するものを選びます。必須です。
+    - `ENGINE_ARGS`: `-c 8192 -ngl all -fa on`。llama.cppの追加オプションです。例: `-c 8192 -ngl all -fa on`。GPUをすべて使うには`-ngl all`を追加します。`LLAMA_ARG_*=val`のような値も使えます。
+    - `LOG_LEVEL`: `debug`、`info`、`warn`、または`error`。ログレベルです。`debug`、`info`、`warn`、`error`から選びます。
+    - `LLAMACPP_REQUIRED_GPU_MEMORY`: `8Gi`、`8192`、または`8192Mi`。モデルに必要なメモリです。`8Gi`、`8192`、`8192Mi`のような値を受け付けます。NVIDIAでは`nvidia.com/gpumem`をMiBで設定し、SparkではPodのメモリを設定します。
+
+    **動作**
+    まず`llm-init`がモデルをダウンロードして準備します。準備ができると、`llama.cpp`がモデルの提供を始めます。この2つは別々に動きますが、ファイルと進捗情報を共有します。
+
+    **構成**
+    - **llama.cpp**: モデルを実行し、APIリクエストに応答します（ポート8081）
+    - **llm-init**: モデルをダウンロードし、進捗を表示し、ポート8090でOpenAI APIを提供して`llamacpp`へ中継します
+
+    **アクセラレータのモード**
+    | モード         | デバイス          | 詳細                                                               |
+    |----------------|-------------------|---------------------------------------------------------------------|
+    | `nvidia`       | GPU (CUDA)        | `LLAMACPP_REQUIRED_GPU_MEMORY`を設定します。GPUをすべて使うには`-ngl all` |
+    | `nvidia-gb10`  | GPU (Spark)       | 上と同じですが、メモリはPodが管理します                            |
+
+    **モデルの保存先**
+    モデルファイルはすべて、`appCommon/huggingface`の共有フォルダに保存され、`/cache/hf/hub`としてマウントされます。同種のアプリはこの場所をモデルに使います。
+
+    **リソースの目安**
+    - CPU、RAM、GPUはChartに基づいて自動設定されます。ディスク設定は固定です。
+    - GPUを使うには、`ENGINE_ARGS`に`-ngl all`を設定します。GPUへすべてオフロードするには`-ngl all`を使います。
