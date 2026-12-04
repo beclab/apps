@@ -1,0 +1,71 @@
+metadata:
+  title: Base du moteur Ollama
+  description: Base générique du moteur Ollama. Choisir n'importe quel modèle de la bibliothèque Ollama à l'installation, via des variables d'environnement
+
+spec:
+  upgradeDescription: |
+    Mise à jour d'Ollama de v0.40.16 vers v0.40.21. Chart 1.3.21.
+
+    **Modifications** (utiles pour Olares)
+
+    v0.40.21
+    - Ajoute Qwen4-35B-A3B.
+    - Met à jour llama.cpp vers b12973.
+
+    v0.40.20
+    - Ajoute MedGemma 2, le modèle de santé de Google pour les parcours cliniques.
+    - Les appels d'outils Gemma 4 qui ne peuvent pas être analysés renvoient désormais une erreur indiquant le nom de l'outil, au lieu d'être ignorés. Un `}` manquant avant un `]` est réparé lorsque le résultat est du JSON valide.
+    - Les points de terminaison compatibles OpenAI `/v1/chat/completions` et `/v1/completions` émettent une trame d'erreur SSE suivie de `data: [DONE]` lorsque la génération échoue après le début du flux. Les identifiants de réponse de completion sont uniques et ne sont plus choisis parmi 999 valeurs.
+    - `ollama show` affiche chaque licence séparément. Le champ `license` existant est toujours renvoyé pour les anciens clients. `ollama launch claude` transmet une limite de contexte locale fixe, y compris les limites inférieures à 100k.
+
+    v0.40.19
+    - Met à jour llama-server.
+
+    v0.40.18
+    - Met à jour llama.cpp vers b12651 et retire les builds JetPack 5.
+
+    v0.40.17
+    - Modifier le réglage de décalage de contexte ne recharge plus le modèle.
+    - Les définitions d'outils conservent les mots-clés de schéma JSON qu'Ollama ne modélise pas, au lieu de les supprimer. Désactiver thinking correspond désormais au plus bas niveau de raisonnement pris en charge par le modèle, au lieu d'être ignoré.
+    - `ollama launch claude` charge les outils MCP lorsqu'ils sont nécessaires. `ollama launch opencode` définit les options de thinking à partir des métadonnées du modèle.
+
+    Modifications en amont propres à une plateforme
+    - Inkling 2 Mini (v0.40.17) et Molmo 3 (v0.40.20, 4B et 8B) sont réservés à Apple silicon dans ces versions. Les accélérations Metal d'Inkling 2, le compactage du tampon Engram MLX, les budgets d'image déclarés plus grands de Gemma 4 et le traitement simultané de plusieurs requêtes sur Apple silicon ne s'appliquent pas à ce conteneur Linux.
+    - Le mmap Vulkan pour les GPU intégrés, le correctif de cache KV des iGPU Windows et le préréglage CUDA SM120 pour Windows on ARM ne correspondent pas au chemin NVIDIA CUDA utilisé ici.
+    - Les images JetPack 5 ont été retirées dans la v0.40.18. Les déploiements NVIDIA et DGX Spark de ce chart utilisent l'image CUDA standard.
+
+    Notes de version détaillées :
+    https://github.com/ollama/ollama/releases
+
+  fullDescription: |
+    **NOTE IMPORTANTE**  
+    Cette application est un modèle et ne peut pas être utilisée seule. Pour l'utiliser, définissez les variables d'environnement ci-dessous afin de connecter un modèle précis.
+
+    **Guide des variables d'environnement**
+    - `MODEL_SOURCE` : `ollama://<model>:<tag>`. Source dans la bibliothèque Ollama depuis laquelle le modèle est récupéré, par exemple `ollama://qwen3.5:2b` ou `ollama://gemma3:27b`. Parcourez les modèles sur https://ollama.com/library.
+    - `MODEL_NAME` : `<model>:<tag>`. Nom du modèle. Utilisez la chaîne qui suit `ollama://` dans `MODEL_SOURCE`, par exemple `qwen3.5:2b`. Ce nom sert aussi d'alias OpenAI.
+    - `MODEL_MODE` : `chat` ou `embedding`. Utilisez `chat` pour les modèles de conversation et `embedding` pour les modèles d'embedding.
+    - `MODEL_SUPPORTS` : options de capacité du modèle (Vision / Tools / Thinking / None). Indiquez ce que votre modèle prend en charge. Vérifiez les capacités sur la page du modèle à ollama.com/library.
+    - `ENGINE_ARGS` : `OLLAMA_KEEP_ALIVE=-1 OLLAMA_CONTEXT_LENGTH=65536 ...`. Le chart utilise `-1` par défaut sur le daemon Ollama (conservé en VRAM). llm-init ne transmet pas cette valeur.
+    - `LOG_LEVEL` : `debug`, `info`, `warn` ou `error`. Niveau de journal du conteneur llm-init.
+    - `OLLAMA_REQUIRED_GPU_MEMORY` : `8Gi`, `8192` ou `8192Mi`. Mémoire nécessaire au modèle. Sur NVIDIA, cela définit `nvidia.com/gpumem` en Mio ; sur Spark, cela définit la mémoire du pod.
+
+    **Fonctionnement**
+    D'abord, `llm-init` récupère le modèle dans la bibliothèque Ollama et le prépare. Ensuite, le daemon Ollama commence à le servir lorsqu'il est prêt. Ces deux parties s'exécutent séparément, mais partagent les fichiers et les informations de progression.
+
+    **Composants**
+    - **Daemon Ollama** (port 11434) : récupère et sert le modèle
+    - **llm-init** (port 8090) : pilote le téléchargement du modèle, affiche la progression et fournit l'API OpenAI, relayée vers Ollama
+
+    **Modes d'accélération**
+    | Mode           | Appareil          | Détails                                                              |
+    |----------------|-------------------|----------------------------------------------------------------------|
+    | `nvidia`       | GPU (CUDA)        | Définir `OLLAMA_REQUIRED_GPU_MEMORY` ; Ollama utilise le GPU par défaut |
+    | `nvidia-gb10`  | GPU (Spark)       | Comme ci-dessus, mais la mémoire est gérée par le pod               |
+
+    **Stockage des modèles**
+    Tous les modèles récupérés sont stockés dans un dossier partagé à `appCommon/ollama`. Toutes les applications basées sur Ollama utilisent cet emplacement, de sorte que les blobs sont dédupliqués par empreinte entre les installations.
+
+    **Conseils sur les ressources**
+    - Le CPU, la RAM et le GPU se configurent automatiquement d'après le chart ; les réglages de disque sont fixes.
+    - Pour les grands modèles (par exemple gemma3:27b), définissez `OLLAMA_CONTEXT_LENGTH` et `OLLAMA_KV_CACHE_TYPE` dans `ENGINE_ARGS` afin d'équilibrer la longueur de contexte et l'usage de la VRAM.
