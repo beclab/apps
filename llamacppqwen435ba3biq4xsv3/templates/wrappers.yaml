@@ -1,0 +1,152 @@
+# Engine wrapper script, mounted into the llama.cpp (engine) container at
+# /llm-init/wrappers. Sources the helpers llm-init publishes into RUN_DIR
+# with Olares chart specifics (-m "$MODEL_FILE"). Prefers
+# ${RUN_DIR}/engine_args from the Model Console model-card SSOT;
+# supervise_engine relaunches on engine_restart bumps.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-init-wrappers
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: llamacpp
+data:
+  llamacpp.sh: |
+    #!/bin/sh
+    set -eu
+
+    ENGINE=llamacpp
+    # Source the shared helpers llm-init publishes into RUN_DIR. That copy can
+    # arrive late - the two containers are separate Deployments with no ordering
+    # between them - so waiting here is the normal path.
+    WRAPPER_COMMON=${WRAPPER_COMMON:-"$(dirname "$0")/common.sh"}
+    _common_copy=$(mktemp "${TMPDIR:-/tmp}/llamacpp-common.XXXXXX")
+    _wc=0
+    while ! cp "$WRAPPER_COMMON" "$_common_copy" 2>/dev/null; do
+        if [ "$_wc" -ge "${WRAPPER_COMMON_WAIT:-3600}" ]; then
+            rm -f "$_common_copy"
+            printf '[wrapper] %s could not be read\n' "$WRAPPER_COMMON" >&2
+            exit 1
+        fi
+        printf '[wrapper] waiting for %s (elapsed=%ss)\n' "$WRAPPER_COMMON" "$_wc"
+        sleep 5
+        _wc=$((_wc + 5))
+    done
+    . "$_common_copy"
+    rm -f "$_common_copy"
+    unset _common_copy _wc
+
+    wait_for_sentinel
+    wait_for_engine_args_handoff
+
+    snapshot="${HF_HUB_CACHE:-/cache/hf/hub}/models--unsloth--Qwen4-35B-A3B-GGUF/snapshots/85a51187d937d87d799be9a10fa30732ee31432c"
+    model_prefix="$snapshot/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS"
+    MODEL_FILE="$model_prefix-00001-of-00002.gguf"
+    PROJECTOR="$snapshot/mmproj-BF16.gguf"
+    for shard in "$PROJECTOR" "$MODEL_FILE" "$model_prefix-00002-of-00002.gguf"; do
+        [ -s "$shard" ] || { log "missing model shard: $shard"; exit 1; }
+    done
+
+    LLAMA_SERVER_BIN="${LLAMA_SERVER_BIN:-}"
+    if [ -z "$LLAMA_SERVER_BIN" ]; then
+        if [ -x /app/llama-server ]; then
+            LLAMA_SERVER_BIN=/app/llama-server
+        else
+            LLAMA_SERVER_BIN="$(command -v llama-server 2>/dev/null || true)"
+        fi
+    fi
+    if [ -z "$LLAMA_SERVER_BIN" ] || [ ! -x "$LLAMA_SERVER_BIN" ]; then
+        log "llama-server binary not found"
+        exit 127
+    fi
+
+    LLAMA_SERVER_DIR=$(dirname "$LLAMA_SERVER_BIN")
+    export LD_LIBRARY_PATH="${LLAMA_SERVER_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+    if [ -d "${LLAMA_SERVER_DIR}/lib" ]; then
+        export LD_LIBRARY_PATH="${LLAMA_SERVER_DIR}/lib:${LD_LIBRARY_PATH}"
+    fi
+
+    # supervise_engine calls this hook before every launch. An empty model
+    # card clears the flags; a missing handoff uses the initial chart value.
+    chart_engine_args=${ENGINE_ARGS:-}
+    load_engine_args_from_handoff() {
+        ENGINE_ARGS=$chart_engine_args
+        if [ -f "$ENGINE_ARGS_FILE" ]; then
+            # Preserve embedded and trailing newlines through command substitution.
+            ENGINE_ARGS=$(cat "$ENGINE_ARGS_FILE" && printf .)
+            ENGINE_ARGS=${ENGINE_ARGS%.}
+        fi
+    }
+
+    # Match Model Console shlex: quotes group literal text and an unquoted
+    # backslash escapes the next character. Shell expansion is never needed.
+    next_engine_arg() {
+        engine_arg=
+        started=false
+        while [ -n "$remaining" ]; do
+            case "$remaining" in
+                [[:space:]]*)
+                    remaining=${remaining#?}
+                    if "$started"; then return 0; fi
+                    continue ;;
+                \'*|\"*)
+                    case "$remaining" in \'*) quote="'" ;; *) quote='"' ;; esac
+                    remaining=${remaining#?}
+                    part=${remaining%%"$quote"*}
+                    if [ "$part" = "$remaining" ]; then
+                        log "invalid ENGINE_ARGS: unterminated quote" >&2
+                        exit 2
+                    fi
+                    remaining=${remaining#*"$quote"} ;;
+                \\*)
+                    remaining=${remaining#?}
+                    if [ -z "$remaining" ]; then
+                        log "invalid ENGINE_ARGS: trailing backslash" >&2
+                        exit 2
+                    fi
+                    tail=${remaining#?}
+                    part=${remaining%"$tail"}
+                    remaining=$tail ;;
+                *)
+                    part=${remaining%%[[:space:]\'\"\\]*}
+                    remaining=${remaining#"$part"} ;;
+            esac
+            engine_arg=$engine_arg$part
+            started=true
+        done
+        "$started"
+    }
+
+    run_llamacpp() {
+        # supervise_engine loads the latest handoff before each invocation.
+        remaining=${ENGINE_ARGS:-}
+        cmd_count=$#
+        while next_engine_arg; do
+            case "$engine_arg" in
+                LLAMA_ARG_*=*)
+                    case "${engine_arg%%=*}" in
+                        *[!a-zA-Z0-9_]*) log "invalid LLAMA_ARG_ variable name" >&2; exit 2 ;;
+                    esac
+                    export "$engine_arg" ;;
+                *) set -- "$@" "$engine_arg" ;;
+            esac
+        done
+        # Keep the original container CMD after ENGINE_ARGS, with its quoting.
+        while [ "$cmd_count" -gt 0 ]; do
+            cmd_arg=$1
+            shift
+            set -- "$@" "$cmd_arg"
+            cmd_count=$((cmd_count - 1))
+        done
+        log "starting llama.cpp with model=$MODEL_FILE alias=${MODEL_NAME:-unset} (bin=$LLAMA_SERVER_BIN)"
+        exec "$LLAMA_SERVER_BIN" \
+            -m "$MODEL_FILE" \
+            --alias "${MODEL_NAME:-llm-init-model}" \
+            --host 0.0.0.0 \
+            --port "${LLAMACPP_PORT:-8081}" \
+            --mmproj "$PROJECTOR" \
+            --metrics \
+            "$@"
+    }
+
+    supervise_engine run_llamacpp "$@"
