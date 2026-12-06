@@ -123,6 +123,33 @@ spec:
             limits: {cpu: 100m, memory: 64Mi}
           securityContext:
             runAsUser: 0
+        # Disk guard: the one-time model download needs about 120 GiB free
+        # on the huggingface cache volume. metadata requiredDisk stays small so
+        # resuming an installed app is never blocked by the one-time download
+        # size; this guard fails fast and visibly (Model Console error + Retry)
+        # when a fresh install or re-download would not fit.
+        - name: disk-guard
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          command:
+            - sh
+            - -c
+            - |
+              avail_kb=$(df -k /cache/hf/hub | awk 'NR==2{print $4}')
+              need_kb=$(( 120 * 1048576 ))
+              if [ "$avail_kb" -lt "$need_kb" ]; then
+                echo "disk-guard: $((avail_kb/1048576)) GiB free under the app's huggingface cache, but a fresh model download needs about 120 GiB. Free disk space and press Retry."
+                exit 1
+              fi
+              echo "disk-guard: $((avail_kb/1048576)) GiB free, fresh model download needs about 120 GiB"
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /cache/hf/hub
+              readOnly: true
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          securityContext:
+            runAsUser: 0
       containers:
         - name: llm-init
           # Upgrade to an image built with native ENGINE_KIND=strata support.
