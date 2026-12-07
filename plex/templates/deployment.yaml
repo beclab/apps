@@ -1,4 +1,9 @@
 {{- $gpu := .Values.gpu | default ((.Values.GPU | default dict).Type) | default "cpu" -}}
+{{- $transcodeLimit := (get (.Values.olaresEnv | default dict) "PLEX_TRANSCODE_SIZE_LIMIT" | default "10Gi" | toString | trim) -}}
+{{- if not (regexMatch "^[1-9][0-9]*Gi?$" $transcodeLimit) -}}
+  {{- fail "PLEX_TRANSCODE_SIZE_LIMIT must be a positive whole number followed by G or Gi (for example, 20G or 20Gi)" -}}
+{{- end -}}
+{{- $transcodeLimit = printf "%sGi" ($transcodeLimit | trimSuffix "Gi" | trimSuffix "G") -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -23,19 +28,31 @@ spec:
     spec:
       enableServiceLinks: false
       initContainers:
-        - name: init-permissions
-          image: beclab/aboveos-busybox:1.37.0
-          command: [sh, -ec, 'mkdir -p /config /transcode; chown 1000:1000 /config /transcode']
+        - name: prepare-plex-service
+          image: plexinc/pms-docker:1.43.5.11079-b3b13e506
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+          command: [/bin/sh, -ec]
+          args:
+            - |
+              test "$(id -u)" = "$(id -u plex)"
+              test "$(id -g)" = "$(id -g plex)"
+              src=/etc/services.d/plex/run
+              test "$(grep -Ec '^exec ([^ ]*/)?s6-setuidgid plex ' "$src")" -eq 1
+              sed -E 's@^exec ([^ ]*/)?s6-setuidgid plex @exec @' "$src" > /service/run
+              chmod 0555 /service/run
           volumeMounts:
-            - name: config
-              mountPath: /config
-            - name: transcode
-              mountPath: /transcode
+            - name: plex-service
+              mountPath: /service
       containers:
         - name: plex
           image: plexinc/pms-docker:1.43.5.11079-b3b13e506
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
           ports:
             - name: http
               containerPort: 32400
@@ -72,6 +89,13 @@ spec:
               port: http
             periodSeconds: 10
           volumeMounts:
+            # s6-overlay-preinit only needs setuid root to create this directory.
+            - name: s6-runtime
+              mountPath: /run/s6
+            - name: plex-service
+              mountPath: /etc/services.d/plex/run
+              subPath: run
+              readOnly: true
             - name: config
               mountPath: /config
             - name: transcode
@@ -113,6 +137,10 @@ spec:
               mountPath: /app
               readOnly: true
       volumes:
+        - name: s6-runtime
+          emptyDir: {}
+        - name: plex-service
+          emptyDir: {}
         - name: setup-script
           configMap:
             name: plex-setup
@@ -122,7 +150,7 @@ spec:
             type: DirectoryOrCreate
         - name: transcode
           emptyDir:
-            sizeLimit: 10Gi
+            sizeLimit: {{ $transcodeLimit | quote }}
         - name: movies
           hostPath:
             path: {{ .Values.userspace.userData }}/Movies
