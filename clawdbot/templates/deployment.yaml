@@ -1,8 +1,8 @@
 # openclaw.json lifecycle:
-  # 1) init-permissions prepares named roots; UID 1000 seeds missing defaults.
+  # 1) init-data (UID 1000) prepares named directories and seeds missing defaults.
   # 2) Runtime: app reads/writes openclaw.json on app-data-config; changes persist across restarts.
   # 3) Helm upgrade: init only copies default when file is missing; never overwrites.
-{{- $openclawImage := "beclab/openclaw-openclaw:2026.11.3" -}}
+{{- $openclawImage := "beclab/openclaw-openclaw:2026.12.3" -}}
 {{- $brewBaseImage := "beclab/harveyff-openclaw-brew-base:2026.10.28-cli.10-r1" -}}
 {{- $brewBinPath := "/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin:/home/linuxbrew/.linuxbrew/opt/unzip/bin" -}}
 {{- $containerPath := printf "/opt/olares/bin:%s:/home/node/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" $brewBinPath -}}
@@ -41,36 +41,6 @@ spec:
         fsGroup: 1000
 
       initContainers:
-        - name: init-permissions
-          image: "beclab/aboveos-busybox:1.37.0"
-          securityContext:
-            runAsUser: 0
-          command: ["sh", "-c"]
-          args:
-            - |
-              set -eu
-              for d in /home/node /home/node/.openclaw /home/node/.npm-global \
-                       /home/node/.npm-global/bin /home/node/.config \
-                       /home/node/.config/letsencrypt /home/node/letsencrypt \
-                       /home/node/letsencrypt/config /home/node/letsencrypt/work \
-                       /home/node/letsencrypt/logs /home/node/.openclaw/skills \
-                       /home/linuxbrew /home/linuxbrew/.linuxbrew; do
-                if [ -L "$d" ]; then
-                  echo "[init-permissions] refusing symlink at managed directory: $d" >&2
-                  exit 1
-                fi
-                mkdir -p "$d"
-                chown 1000:1000 "$d"
-              done
-              chmod 700 /home/node /home/node/.openclaw
-              echo "[init-permissions] prepared fixed directory roots; no recursive traversal"
-          volumeMounts:
-            - name: app-data-config
-              mountPath: /home/node/.openclaw
-            - name: app-data-node
-              mountPath: /home/node
-            - name: brew-volume
-              mountPath: /home/linuxbrew
         - name: init-install-brew
           image: "{{ $brewBaseImage }}"
           securityContext:
@@ -82,6 +52,17 @@ spec:
               set -euo pipefail
               init_brew_started=$SECONDS
               echo "[init-timing] phase=brew event=start"
+              for d in /home/linuxbrew /home/linuxbrew/.linuxbrew; do
+                if [ -L "$d" ]; then
+                  echo "[init-brew] refusing symlink at managed directory: $d" >&2
+                  exit 1
+                fi
+                mkdir -p "$d"
+                if [ ! -w "$d" ]; then
+                  echo "[init-brew] $d is not writable by UID 1000; repair its ownership explicitly before resuming." >&2
+                  exit 1
+                fi
+              done
               if [ -x /home/linuxbrew/.linuxbrew/bin/brew ] && \
                  cmp -s /brew-staging/.linuxbrew/.brew-base-build /home/linuxbrew/.linuxbrew/.brew-base-build 2>/dev/null; then
                 echo "[init-brew] brew base up to date, skip"
@@ -89,13 +70,47 @@ spec:
                 echo "[init-brew] updating brew base on volume..."
                 init_copy_started=$SECONDS
                 echo "[init-timing] phase=brew-copy event=start"
+                prefix=/home/linuxbrew/.linuxbrew
+                staging=/brew-staging/.linuxbrew
+                if [ -L "$prefix/share" ]; then
+                  echo "[init-brew] refusing symlink at $prefix/share" >&2
+                  exit 1
+                fi
+                # Homebrew expands a keg link into a shared directory when a
+                # second formula contributes files. Keep its links in place.
+                merge_keg_links() {
+                  local source=$1 dest=$2 child target
+                  for child in "$source"/*; do
+                    target="$dest/${child##*/}"
+                    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+                      ln -srT --no-dereference -- "$prefix/${child#"$staging"/}" "$target"
+                    elif [ -d "$child" ] && [ ! -L "$child" ] &&
+                         [ -d "$target" ] && [ ! -L "$target" ]; then
+                      merge_keg_links "$child" "$target"
+                    fi
+                  done
+                }
+                shopt -s dotglob nullglob
                 # Copy the managed base, then commit its marker last. A killed
                 # copy must never make the next initialization skip an incomplete base.
-                for entry in /brew-staging/.linuxbrew/* \
-                             /brew-staging/.linuxbrew/.[!.]* \
-                             /brew-staging/.linuxbrew/..?*; do
-                  [ -e "$entry" ] || [ -L "$entry" ] || continue
+                for entry in "$staging"/*; do
                   [ "$(basename "$entry")" != ".brew-base-build" ] || continue
+                  if [ "$entry" = "$staging/share" ] && [ -d "$prefix/share" ]; then
+                    for item in "$entry"/*; do
+                      dest="$prefix/share/${item##*/}"
+                      if [ -L "$item" ] && [ -d "$dest" ] && [ ! -L "$dest" ]; then
+                        source_dir=$(realpath -e -- "$item")
+                        if [[ "$source_dir" != "$staging"/Cellar/* ]] || [ ! -d "$source_dir" ]; then
+                          echo "[init-brew] cannot merge $item into $dest" >&2
+                          exit 1
+                        fi
+                        merge_keg_links "$source_dir" "$dest"
+                      else
+                        cp -af -- "$item" "$prefix/share/"
+                      fi
+                    done
+                    continue
+                  fi
                   # Homebrew bottles contain read-only files (0444/0555).
                   # Replace those managed files through their writable parent.
                   cp -af "$entry" /home/linuxbrew/.linuxbrew/
@@ -123,7 +138,7 @@ spec:
           terminationMessagePath: /dev/termination-log
           terminationMessagePolicy: File
           imagePullPolicy: IfNotPresent
-        - name: init-chmod-data
+        - name: init-data
           image: "beclab/aboveos-busybox:1.37.0"
           securityContext:
             runAsUser: 1000
@@ -133,6 +148,22 @@ spec:
             - "-c"
             - |
               set -eu
+              for d in /home/node /home/node/.openclaw /home/node/.npm-global \
+                       /home/node/.npm-global/bin /home/node/.config \
+                       /home/node/.config/letsencrypt /home/node/letsencrypt \
+                       /home/node/letsencrypt/config /home/node/letsencrypt/work \
+                       /home/node/letsencrypt/logs; do
+                if [ -L "$d" ]; then
+                  echo "[init-data] refusing symlink at managed directory: $d" >&2
+                  exit 1
+                fi
+                mkdir -p "$d"
+                if [ ! -w "$d" ]; then
+                  echo "[init-data] $d is not writable by UID 1000; repair its ownership explicitly before resuming." >&2
+                  exit 1
+                fi
+              done
+              chmod 700 /home/node /home/node/.openclaw
               umask 077
               if [ ! -f /home/node/.openclaw/openclaw.json ]; then
                 config_tmp="$(mktemp /home/node/.openclaw/.openclaw.json.init.XXXXXX)"
@@ -140,8 +171,29 @@ spec:
                 chmod 600 "$config_tmp"
                 mv "$config_tmp" /home/node/.openclaw/openclaw.json
               fi
-              if [ ! -r /home/node/.openclaw/openclaw.json ] || [ ! -w /home/node/.openclaw/openclaw.json ]; then
-                echo "[init-data] openclaw.json is not readable/writable by UID 1000; repair its ownership/permissions explicitly before resuming." >&2
+              cfg=/home/node/.openclaw/openclaw.json
+              if [ -L "$cfg" ]; then
+                echo "[init-data] refusing symlink at $cfg" >&2
+                exit 1
+              fi
+              # A root container sharing this volume (docker run -v) can leave the config owned by another UID.
+              # .openclaw belongs to UID 1000, so a same-directory rename replaces the file without root.
+              owner="$(stat -c %u "$cfg")"
+              if [ "$owner" = 1000 ]; then
+                if [ ! -r "$cfg" ] || [ ! -w "$cfg" ]; then chmod u+rw "$cfg"; fi
+              elif [ -r "$cfg" ]; then
+                heal_tmp="$(mktemp /home/node/.openclaw/.openclaw.json.heal.XXXXXX)"
+                cat "$cfg" > "$heal_tmp"
+                if ! cmp -s "$cfg" "$heal_tmp"; then
+                  rm -f "$heal_tmp"
+                  echo "[init-data] could not copy openclaw.json owned by UID $owner; it was left unchanged." >&2
+                  exit 1
+                fi
+                mv -f "$heal_tmp" "$cfg"
+                echo "[init-data] openclaw.json was owned by UID $owner; replaced it with an identical copy owned by UID 1000"
+              fi
+              if [ ! -r "$cfg" ] || [ ! -w "$cfg" ]; then
+                echo "[init-data] openclaw.json is not readable/writable by UID 1000. In LarePass Files, open Data/{{ .Release.Name }}/config/openclaw.json, set Permission to User, then resume the app." >&2
                 exit 1
               fi
               if [ ! -f /home/node/.config/letsencrypt/cli.ini ]; then
@@ -168,12 +220,6 @@ spec:
           terminationMessagePath: /dev/termination-log
           terminationMessagePolicy: File
           imagePullPolicy: IfNotPresent
-        # Flatten the olares-* skills baked into the brew-base image
-        # (/skills-staging) into OpenClaw's managed skills dir
-        # (~/.openclaw/skills = /home/node/.openclaw/skills). Runs after
-        # init-permissions (dir exists + owned 1000). Per-dir refresh so any
-        # user/bundled skills are never touched; skipped if the image has no
-        # /skills-staging.
         - name: init-skills
           image: "{{ $brewBaseImage }}"
           imagePullPolicy: IfNotPresent
@@ -184,18 +230,45 @@ spec:
           args:
             - |
               set -eu
-              if [ ! -d /skills-staging ]; then
-                echo "[init-skills] /skills-staging not in image; skipping"
-                exit 0
+              cd /home/node/.openclaw
+              # Leave the original tree on the volume. After interruption, a
+              # missing live tree and a legacy backup resume the same copy.
+              legacy=.skills-before-uid1000
+              if [ -L skills ] || [ -L "$legacy" ]; then
+                echo "[init-skills] refusing symlink at migration root" >&2
+                exit 1
               fi
-              mkdir -p /home/node/.openclaw/skills
+              if [ -d skills ] && [ ! -w skills ]; then
+                if [ -e "$legacy" ]; then
+                  echo "[init-skills] backup already exists beside a non-writable skills directory" >&2
+                  exit 1
+                fi
+                mv -T -- skills "$legacy"
+              fi
+              if [ ! -e skills ] && [ -d "$legacy" ]; then
+                staged=$(mktemp -d .skills-copy.XXXXXXXX)
+                trap 'rm -rf -- "$staged"' EXIT
+                cp -a --no-preserve=ownership -- "$legacy/." "$staged/"
+                chmod u+rwx "$staged"
+                mv -T -- "$staged" skills
+                trap - EXIT
+                echo "[init-skills] migrated existing skills as UID $(id -u)"
+              fi
+              mkdir -p skills
+              # Existing names can contain user edits, including names that
+              # also ship in the image. Seed only absent skills, atomically.
               for d in /skills-staging/*/; do
-                name="$(basename "$d")"
-                rm -rf "/home/node/.openclaw/skills/$name"
-                cp -a "$d" "/home/node/.openclaw/skills/$name"
+                [ -d "$d" ] || continue
+                name=$(basename "$d")
+                if [ -e "skills/$name" ] || [ -L "skills/$name" ]; then
+                  continue
+                fi
+                staged=$(mktemp -d .skills-seed.XXXXXXXX)
+                trap 'rm -rf -- "$staged"' EXIT
+                cp -a --no-preserve=ownership -- "$d." "$staged/"
+                mv -T -- "$staged" "skills/$name"
+                trap - EXIT
               done
-              echo "[init-skills] Olares skills flattened into /home/node/.openclaw/skills:"
-              ls -1 /skills-staging
           resources: {}
           volumeMounts:
             - mountPath: /home/node/.openclaw
@@ -210,7 +283,66 @@ spec:
             runAsUser: 1000
             runAsGroup: 1000
           workingDir: /app
-          command: ["/usr/local/bin/node", "/app/openclaw.mjs", "doctor", "--fix", "--non-interactive", "--no-workspace-suggestions"]
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              {{- if eq (int .Values.workloads.clawdbot.replicaCount) 1 }}
+              # Recreate has terminated the previous pod, and only this pod
+              # writes the state. Owner records from OpenClaw releases before
+              # processNamespace (lock files and state leases) cannot be
+              # verified from a new pod, so Doctor refuses maintenance forever.
+              # Process start ticks are not usable here because they restart
+              # with every node boot.
+              /usr/local/bin/node --no-warnings=ExperimentalWarning --input-type=module <<'JS'
+              import fs from 'node:fs';
+              import { DatabaseSync } from 'node:sqlite';
+              const state = process.env.OPENCLAW_STATE_DIR;
+              const dir = state + '/tmp/openclaw-1000';
+              const legacyOwner = (owner) => owner !== null && typeof owner === 'object' &&
+                Number.isSafeInteger(owner.pid) && owner.pid > 0 && owner.processNamespace == null;
+              let backup;
+              const archive = () => {
+                if (!backup) {
+                  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+                  backup = fs.mkdtempSync(dir + '/gateway-owners.legacy-');
+                }
+                return backup;
+              };
+
+              const locks = [];
+              for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+                if (!/\.lock(\.gateway-restoration)?$/.test(name) || !fs.lstatSync(dir + '/' + name).isFile()) continue;
+                let lock;
+                try { lock = JSON.parse(fs.readFileSync(dir + '/' + name, 'utf8')); } catch { continue; }
+                if (legacyOwner(lock) && lock.configPath === state + '/openclaw.json' &&
+                    (lock.stateDir === undefined || lock.stateDir === state)) locks.push(name);
+              }
+              for (const name of locks) fs.renameSync(dir + '/' + name, archive() + '/' + name);
+              if (locks.length) console.log('[init-state] archived legacy owner locks to ' + backup + ': ' + locks.join(', '));
+
+              const dbPath = state + '/state/openclaw.sqlite';
+              if (fs.existsSync(dbPath)) {
+                const db = new DatabaseSync(dbPath);
+                db.exec('PRAGMA busy_timeout = 15000');
+                if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'state_leases'").get()) {
+                  const leases = db.prepare('SELECT * FROM state_leases').all().filter((row) => {
+                    try { return legacyOwner(JSON.parse(row.payload_json ?? '').owner); } catch { return false; }
+                  });
+                  if (leases.length) {
+                    fs.writeFileSync(archive() + '/state_leases.json', JSON.stringify(leases, null, 2), { mode: 0o600 });
+                    const drop = db.prepare('DELETE FROM state_leases WHERE scope = ? AND lease_key = ? AND owner = ?');
+                    db.exec('BEGIN IMMEDIATE');
+                    for (const row of leases) drop.run(row.scope, row.lease_key, row.owner);
+                    db.exec('COMMIT');
+                    console.log('[init-state] released legacy state leases (saved to ' + backup + '/state_leases.json): ' +
+                      leases.map((row) => row.scope + '/' + row.lease_key).join(', '));
+                  }
+                }
+                db.close();
+              }
+              JS
+              {{- end }}
+              exec /usr/local/bin/node /app/openclaw.mjs doctor --fix --non-interactive --no-workspace-suggestions
           env:
             - name: HOME
               value: /home/node
@@ -498,6 +630,8 @@ spec:
         - image: "docker.io/beclab/docker:29.3.0-dind"
           name: docker-dind
           securityContext:
+            runAsUser: 0
+            runAsGroup: 0
             privileged: true
           env:
             - name: DOCKER_TLS_CERTDIR
