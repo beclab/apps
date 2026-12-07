@@ -26,3 +26,7 @@ inactive: false
 {{- define "searxng.contactURL" -}}
 {{- index (.Values.olaresEnv | default dict) "SEARXNG_CONTACT_URL" | default "" | trim -}}
 {{- end }}
+
+{{- define "searxng.defaultLanguage" -}}
+{{- index (.Values.olaresEnv | default dict) "SEARXNG_DEFAULT_LANGUAGE" | default "" | trim | default "all" -}}
+{{- end }}
