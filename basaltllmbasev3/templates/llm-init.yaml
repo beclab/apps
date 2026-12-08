@@ -1,0 +1,216 @@
+{{- $dom := .Values.domain | default dict -}}
+{{- $us := .Values.userspace | default dict -}}
+{{- $appCommon := $us.appCommon | default "/olares/common" -}}
+{{- $clientDomainENV := split "," ($dom.basaltclient | default "localhost") -}}
+{{- $clientDomain := index $clientDomainENV "_0" -}}
+{{- $oe := .Values.olaresEnv | default dict -}}
+{{- $modelSource := $oe.MODEL_SOURCE | default "" -}}
+{{- $modelName := $oe.MODEL_NAME | default "" -}}
+{{- $modelMode := $oe.MODEL_MODE | default "" -}}
+{{- /* MODEL_SUPPORTS is a multi-select of coarse capability GROUPS (vision /
+       tools / thinking). Expand each group into the supports_* keys llm-init
+       validates, then re-join into the CSV the container env expects. */ -}}
+{{- $supportsGroups := dict
+       "vision" "supports_vision"
+       "tools" "supports_function_calling,supports_parallel_function_calling,supports_tool_choice"
+       "thinking" "supports_reasoning,supports_reasoning_effort"
+       "none" ""
+       "embedding" "" -}}
+{{- $modelSupports := $oe.MODEL_SUPPORTS | default "" -}}
+{{- $expandedSupports := list -}}
+{{- range $tok := splitList "," $modelSupports -}}
+{{- $tok = trim $tok -}}
+{{- if $tok -}}
+{{- if hasKey $supportsGroups $tok -}}
+{{- $mapped := index $supportsGroups $tok -}}
+{{- if $mapped -}}
+{{- $expandedSupports = append $expandedSupports $mapped -}}
+{{- end -}}
+{{- else -}}
+{{- $expandedSupports = append $expandedSupports $tok -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $modelSupports = join "," $expandedSupports -}}
+{{- $engineArgs := $oe.ENGINE_ARGS | default "" -}}
+{{- $logLevel := $oe.LOG_LEVEL | default "info" -}}
+{{- $hfEndpoint := $oe.HF_ENDPOINT | default "" -}}
+{{- $hfToken := $oe.HF_TOKEN | default "" -}}
+{{- $runStateHostPath := include "basalt.runStateHostPath" . -}}
+---
+# llm-init Pod (no GPU). Downloads the checkpoint, writes sentinel + model_path,
+# serves the progress UI and the OpenAI /v1/* proxy on :8090.
+#
+# ENGINE_KIND=strata is the generic OpenAI-compatible adapter: llm-init (v1.7.26)
+# derives the engine URL from the kind and reads ENGINE_HEALTH_PATH, so the
+# progress page and the /v1/* proxy reach this release's shim on :8080.
+# ENGINE_URL no longer exists in this llm-init version.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  # Static name — the engine Deployment uses {{ .Release.Name }} for allowMultipleInstall.
+  name: llminit
+  namespace: '{{ .Release.Namespace }}'
+  labels:
+    io.kompose.service: llm-init
+spec:
+  replicas: {{ .Values.workloads.llminit.replicaCount }}
+  selector:
+    matchLabels:
+      io.kompose.service: llm-init
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        io.kompose.service: llm-init
+    spec:
+      restartPolicy: Always
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      volumes:
+        - name: hf-cache
+          hostPath:
+            path: "{{ $appCommon }}/huggingface"
+            type: DirectoryOrCreate
+        - name: run-state
+          hostPath:
+            path: {{ $runStateHostPath | quote }}
+            type: DirectoryOrCreate
+      initContainers:
+        # hostPath dirs are created root-owned; llm-init runs as UID 1000.
+        # Do not recursively chown the shared model cache.
+        - name: init-chown
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          command:
+            - sh
+            - -ec
+            - |
+              hub={{ include "basalt.hfPath" . | quote }}
+              mkdir -p "$hub/.locks" /run/llm-init
+              chown 1000:1000 "$hub" "$hub/.locks" /run/llm-init
+          volumeMounts:
+            - name: hf-cache
+              mountPath: {{ include "basalt.hfPath" . }}
+            - name: run-state
+              mountPath: /run/llm-init
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          securityContext:
+            runAsUser: 0
+      containers:
+        - name: llm-init
+          image: {{ .Values.images.llmInit | quote }}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: HF_HUB_CACHE
+              value: {{ include "basalt.hfPath" . | quote }}
+            - name: ENGINE_KIND
+              value: strata
+            - name: ENGINE_NAME
+              value: Basalt
+            - name: ENGINE_HEALTH_PATH
+              value: /health
+            - name: MODEL_HEALTH_PORT
+              value: "8080"
+            - name: MODEL_NAME
+              value: {{ $modelName | quote }}
+            - name: MODEL_SOURCE
+              value: {{ $modelSource | quote }}
+            - name: MODEL_MODE
+              value: {{ $modelMode | quote }}
+{{- if $modelSupports }}
+            - name: MODEL_SUPPORTS
+              value: {{ $modelSupports | quote }}
+{{- end }}
+            - name: ENGINE_ARGS
+              value: {{ $engineArgs | quote }}
+            # Large single-file .basalt packs need Xet. The cgroup below is
+            # sized for that download, not for holding the file in memory.
+            - name: HF_ENABLE_XET
+              value: "true"
+{{- if $hfEndpoint }}
+            - name: HF_ENDPOINT
+              value: {{ $oe.HF_ENDPOINT | quote }}
+{{- end }}
+{{- if $hfToken }}
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: HF_TOKEN
+{{- end }}
+            - name: RUN_DIR
+              value: /run/llm-init
+            - name: PORT
+              value: "8090"
+            - name: LOG_LEVEL
+              value: {{ $logLevel | quote }}
+            - name: LOG_FORMAT
+              value: json
+            - name: APP_URL
+              value: "https://{{ $clientDomain }}"
+          ports:
+            - name: http
+              containerPort: 8090
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8090
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /livez
+              port: 8090
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: hf-cache
+              mountPath: {{ include "basalt.hfPath" . }}
+            - name: run-state
+              mountPath: /run/llm-init
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: {{ (.Values.llmInit | default dict).memoryLimit | default "4Gi" | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: download-svc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: llm-init
+spec:
+  selector:
+    io.kompose.service: llm-init
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sharedentrances-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: llm-init
+spec:
+  selector:
+    io.kompose.service: llm-init
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8090
+  type: ClusterIP

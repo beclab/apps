@@ -1,0 +1,141 @@
+{{- include "basalt.validate" . -}}
+{{- $oe := .Values.olaresEnv | default dict -}}
+{{- $us := .Values.userspace | default dict -}}
+{{- $appCommon := $us.appCommon | default "/olares/common" -}}
+{{- $res := include "basalt.resources" . | fromJson -}}
+{{- $gpuMiB := include "llmbase.gpuMiB" $res.gpuMemory -}}
+{{- $runStateHostPath := include "basalt.runStateHostPath" . -}}
+{{- $dataHostPath := include "basalt.dataHostPath" . -}}
+{{- $vision := include "basalt.vision" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  # Primary workload: named after the release (== appid basaltllmbasev3) for
+  # allowMultipleInstall. llm-init reaches it through ENGINE_URL.
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    applications.app.bytetrade.io/gpu-inject: basalt
+spec:
+  replicas: {{ .Values.workloads.basaltllmbasev3.replicaCount }}
+  selector:
+    matchLabels: {io.kompose.service: basalt}
+  strategy: {type: Recreate}
+  template:
+    metadata:
+      labels:
+        io.kompose.service: basalt
+      annotations:
+        checksum/wrappers: {{ include (print $.Template.BasePath "/wrappers.yaml") . | sha256sum }}
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 120
+      volumes:
+        - name: hf-cache
+          hostPath:
+            path: "{{ $appCommon }}/huggingface"
+            type: DirectoryOrCreate
+        - name: run-state
+          hostPath:
+            path: {{ $runStateHostPath | quote }}
+            type: DirectoryOrCreate
+        - name: basalt-data
+          hostPath:
+            # basalt_config.json, the converted .basalt packs, HOME=/data
+            # (~/.cache/basalt: engine log). Each clone owns its tree.
+            path: {{ $dataHostPath | quote }}
+            type: DirectoryOrCreate
+        - name: wrappers
+          configMap:
+            name: llm-init-wrappers
+            defaultMode: 0555
+      containers:
+        - name: basalt
+          image: {{ .Values.images.basalt | quote }}
+          imagePullPolicy: IfNotPresent
+          command: [/bin/bash, /llm-init/wrappers/basalt.sh]
+          env:
+            - name: HF_HUB_CACHE
+              value: {{ include "basalt.hfPath" . | quote }}
+            - {name: WRAPPER_COMMON, value: /run/llm-init/wrappers/common.sh}
+            - {name: WRAPPER_COMMON_WAIT, value: "86400"}
+            - {name: BASALT_PORT, value: "8081"}
+            - {name: SHIM_PORT, value: "8080"}
+            - {name: HOME, value: /data}
+            - {name: PYTHONUNBUFFERED, value: "1"}
+            - name: MODEL_NAME
+              value: {{ $oe.MODEL_NAME | default "" | quote }}
+            - name: MODEL_SOURCE
+              value: {{ $oe.MODEL_SOURCE | default "" | quote }}
+            - name: ENGINE_ARGS
+              value: {{ $oe.ENGINE_ARGS | default "" | quote }}
+            - {name: BASALT_KV, value: {{ $oe.BASALT_KV | default "fp16" | quote }}}
+            - {name: BASALT_MAX_CONTEXT, value: {{ $oe.BASALT_MAX_CONTEXT | default "262144" | quote }}}
+            - {name: BASALT_VISION, value: {{ $vision | quote }}}
+{{- if $oe.HF_ENDPOINT }}
+            - name: HF_ENDPOINT
+              value: {{ $oe.HF_ENDPOINT | quote }}
+{{- end }}
+{{- if $oe.HF_TOKEN }}
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ .Release.Name }}-secrets, key: HF_TOKEN}
+{{- end }}
+          ports:
+            - {name: http, containerPort: 8080}
+          # Olares waits for startupProbe before completing installation.
+          # The wrapper can be up while llm-init is still downloading and a
+          # GGUF first start converts for tens of minutes.
+          startupProbe:
+            exec:
+              command: [/bin/bash, -ec, 'kill -0 1; test -r /run/llm-init/wrappers/common.sh']
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 8640
+          readinessProbe:
+            exec:
+              command: [/bin/sh, /llm-init/wrappers/basalt-healthcheck.sh]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 1
+          volumeMounts:
+            - {name: hf-cache, mountPath: {{ include "basalt.hfPath" . }}, readOnly: true}
+            - {name: run-state, mountPath: /run/llm-init, readOnly: true}
+            - {name: basalt-data, mountPath: /data}
+            - {name: wrappers, mountPath: /llm-init/wrappers, readOnly: true}
+          resources:
+            requests:
+              cpu: {{ $res.cpuRequest | quote }}
+              memory: {{ $res.memoryRequest | quote }}
+              nvidia.com/gpumem: {{ $gpuMiB }}
+            limits:
+              cpu: {{ $res.cpuLimit | quote }}
+              memory: {{ $res.memoryLimit | quote }}
+              nvidia.com/gpumem: {{ $gpuMiB }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: basalt
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector: {io.kompose.service: basalt}
+  ports:
+    - {name: http, port: 8080, targetPort: 8080}
+  type: ClusterIP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: strata
+  namespace: {{ .Release.Namespace }}
+spec:
+  # llm-init (ENGINE_KIND=strata) health-probes strata:8080 to flip its
+  # progress phase to "ready"; that gate enables the entrance data plane.
+  # The official base names its engine Service `strata`. Without this
+  # alias the probe NXDOMAINs, progress stays "loading", and every /v1/*
+  # call answers not_ready / data plane disabled.
+  selector: {io.kompose.service: basalt}
+  ports:
+    - {name: http, port: 8080, targetPort: 8080}
+  type: ClusterIP

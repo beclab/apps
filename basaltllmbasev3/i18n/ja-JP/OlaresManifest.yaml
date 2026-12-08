@@ -1,0 +1,53 @@
+metadata:
+  description: jesdga モデルパックのメニューを備えた Basalt エンジンベース。クローンして使いたいモデルを選択
+  title: Basalt エンジンベース
+spec:
+  fullDescription: |
+    **始める前に**
+
+    このテンプレートをクローンすると、NVIDIA Blackwell GPU 上で互換性のある言語モデルをローカルで実行できます。モデルファイルを選択し、モデルに公開名を付けてください。クライアントはこの公開名を OpenAI 互換リクエストで使用します。
+
+    **Basalt が実行できるもの**
+
+    [Basalt](https://github.com/jesdga95/basalt) は Blackwell（sm_120）上でネイティブの `.basalt` パック形式を提供します。0.7.0 以降、共有エンジンは Qwen3.8-Flash-Next、Qwen4-35B-A3B、Gemma 4、Inkling 2 Mini、DeepSeek-V4.1-Flash、Hy4-flash を継続的にバッチ処理します。`--parallel`、`--batch`、`--slots` フラグはもう存在しません。
+
+    **環境変数の設定**
+
+    - `MODEL_SOURCE`: jesdga パックのメニュー（各項目にサイズが表示されます）から選ぶか、`hf://<repo> --include <file>` を入力します。既製のパック（例: `hf://jesdga/Qwen4-35B-A3B-Basalt --include Qwen4-35B-A3B-NVFP4.basalt`）はそのまま提供されます。GGUF ビルドは初回起動時に一度だけ変換されます。1 つのビルドのすべてのシャードを列挙し、パックが画像を受け取る場合は名前に `mmproj` を含むビジョンプロジェクタも指定します。1 つのビルドに複数のファイルがある場合は、スペースなしのカンマで区切ってソースを繰り返します。スナップショットを固定する場合は、各セグメントに `--revision <sha>` を追加します。
+    - `MODEL_NAME`: 公開モデル ID および OpenAI エイリアス（例: `swift-iq3s`）。Basalt は `/v1/models` でこの名前を正確に返します。
+    - `MODEL_MODE`: `chat`。
+    - `MODEL_SUPPORTS`: Vision / Tools / Thinking / None。Vision を指定するとエンジンの画像リーダーが有効になります（`--vision dynamic`）。Vision にはビジョンプロジェクタ（mmproj）を同梱したパックが必要です。モデルファミリーではなく、モデル単位で設定してください。
+    - `ENGINE_ARGS`: `basalt serve` の追加フラグ（例: `--max-context 131072 --grammar off`）。最後に追加されるため、チャートのデフォルト設定を上書きします。ファイル、ホスト、ポート、エイリアス、GPU、ネットワークはチャートが管理しており、ここでは拒否されます。
+    - `LOG_LEVEL`: `debug`、`info`、`warn`、または `error`。
+    - `BASALT_KV`: KV キャッシュの精度。`fp16`（エンジン既定値、すべてのモデルで受理）を維持してください。`int8`、`nvfp4`、`q4_0`、`k8v4`、`fp8` は、対応がドキュメント化されたモデル専用です。それ以外のモデルではエンジンが拒否します。
+    - エキスパート配置: `--resident-experts` は Qwen4 クラスの MoE モデルにのみ存在します。該当モデルでは `ENGINE_ARGS` 経由で追加してください。それ以外のモデルでは指定しないでください。エンジンが自らエキスパートを配置します。
+    - `BASALT_MAX_CONTEXT`: コンテキストウィンドウ。32768〜262144（デフォルト 262144。32768 を超えると、エラスティック KV ティアがアイドルセッションの KV を RAM に退避させます）。
+    - `BASALT_REQUIRED_GPU_MEMORY`: `1Gi`〜`23Gi` の VRAM クォータ。MiB 単位で `nvidia.com/gpumem` を設定します。
+    - `BASALT_MEMORY_LIMIT`: コンテナメモリ。`2Gi`〜`84Gi`。メモリ要求は `2Gi` に固定です。
+    - `BASALT_CPU_LIMIT`: エンジン用の CPU。1〜20 コア。CPU 要求は 200m に固定です。
+
+    **設定例**
+
+    - 既製のパック: `MODEL_SOURCE` = `hf://jesdga/Qwen4-35B-A3B-Basalt --include Qwen4-35B-A3B-NVFP4.basalt`、`MODEL_NAME` = `qwen4-35b-a3b`、`MODEL_SUPPORTS` = `vision,tools`。
+    - GGUF 変換（Swift 1.5 Qwen3.8-Flash-Next IQ3_S）: `MODEL_SOURCE` = `hf://ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf,Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf`。初回起動時の変換には数十分かかります。変換済みのパックは再起動後も保持されます。
+
+    **動作の仕組み**
+
+    `llm-init` は `MODEL_SOURCE` で指定されたファイルを共有 Hugging Face キャッシュにダウンロードし、準備完了マークを書き込みます。Basalt コンテナはそのマークを待ってパックをリンクし（またはイメージ内のコンバータで GGUF ファイルを 1 つのパックに変換し）、公開名をモデルエイリアスとして v2 設定に書き込み、`basalt serve` を起動します。2 つのコンテナは Common を介して実行状態を共有し、異なるノードで動作することもできます。
+
+    **コンポーネントとアクセス**
+
+    - **Basalt**（ポート 8080）: エンジンの API。OpenAI 互換、Anthropic 互換、内蔵 Web UI を提供します。Basalt UI エントランスはこのポートを開き、重みの読み込み完了を待ちません。
+    - **llm-init**（ポート 8090）: モデルをダウンロードし、進捗を表示し、OpenAI 互換 API を提供して Basalt へプロキシします。
+
+    **アクセラレータ**
+
+    NVIDIA CUDA 13、Blackwell（sm_120）のみに対応します。`BASALT_REQUIRED_GPU_MEMORY` に VRAM クォータを設定してください。
+
+    **モデルの保存場所**
+
+    重みファイルは `appCommon/huggingface` に置かれ、エンジンには読み取り専用でマウントされます。各クローン.pack と設定を `appCommon/huggingface/basalt-data/<release>` に書き込みます。GGUF 変換では数十 GiB の読み書きが発生します。変換済みのパックはアプリの再起動後も保持されます。
+
+    **リソースに関するヒント**
+
+    - 使用前に、メモリと GPU クォータを使用するモデルに合わせて引き上げてください。チャートの小さなデフォルト設定では、大規模モデルは起動しません。

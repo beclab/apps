@@ -1,0 +1,388 @@
+# Scripts mounted at /llm-init/wrappers in the engine container.
+# The shim presents the llama.cpp-style /health that llm-init's llamacpp
+# adapter probes on the Service port (8080) and reverse-proxies everything
+# else to basalt serve on BASALT_PORT (8081). prepare-basalt.py links a
+# downloaded .basalt pack, converts GGUF files to one, writes the v2 config,
+# and execs `basalt serve` with the public MODEL_NAME as the engine alias.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-init-wrappers
+  namespace: {{ .Release.Namespace }}
+data:
+  basalt.sh: |
+    #!/bin/sh
+    set -eu
+
+    ENGINE=basalt
+    WRAPPER_COMMON=${WRAPPER_COMMON:-"$(dirname "$0")/common.sh"}
+    # Snapshot the shared helper locally; a cross-node update may briefly fail to open.
+    _common_copy=$(mktemp "${TMPDIR:-/tmp}/basalt-common.XXXXXX")
+    _wc=0
+    while ! cp "$WRAPPER_COMMON" "$_common_copy" 2>/dev/null; do
+        if [ "$_wc" -ge "${WRAPPER_COMMON_WAIT:-3600}" ]; then
+            rm -f "$_common_copy"
+            printf '[wrapper] %s could not be read\n' "$WRAPPER_COMMON" >&2
+            exit 1
+        fi
+        printf '[wrapper] waiting for %s (elapsed=%ss)\n' "$WRAPPER_COMMON" "$_wc"
+        sleep 5
+        _wc=$((_wc + 5))
+    done
+    # shellcheck source=common.sh
+    . "$_common_copy"
+    rm -f "$_common_copy"
+    unset _wc _common_copy
+
+    resolve_python() {
+        for cand in \
+            /opt/basalt/.venv/bin/python \
+            /opt/basalt/.venv/bin/python3 \
+            "$(command -v python3 2>/dev/null || true)"; do
+            if [ -n "$cand" ] && [ -f "$cand" ]; then
+                printf '%s\n' "$cand"
+                return 0
+            fi
+        done
+        printf '[wrapper] FATAL: no usable Python interpreter found\n' >&2
+        return 1
+    }
+
+    # The shim answers /health (llamacpp shape) on the Service port from the
+    # start, so the pod is ready as soon as the engine loads; it outlives
+    # engine restarts driven by supervise_engine.
+    python3 /llm-init/wrappers/basalt-shim.py &
+
+    wait_for_sentinel
+    wait_for_engine_args_handoff
+    MODEL_PATH=$(read_model_path)
+    BASALT_PYTHON=$(resolve_python)
+    export MODEL_PATH BASALT_PYTHON
+
+    run_basalt() {
+        load_engine_args_from_handoff
+        export ENGINE_ARGS
+        exec "$BASALT_PYTHON" /llm-init/wrappers/prepare-basalt.py
+    }
+
+    supervise_engine run_basalt "$@"
+  basalt-shim.py: |
+    #!/usr/bin/env python3
+    """Small reverse proxy: Service :8080 -> basalt serve :8081.
+
+    GET /health answers in the shape llm-init's llamacpp adapter probes
+    ({"status":"ok"} when the model is loaded, 503 while loading/starting).
+    Everything else — /v1/*, /metrics, the web UI, SSE streams — is proxied
+    through with method, body, headers and streamed response preserved.
+    """
+    import http.client
+    import json
+    import os
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    SHIM_PORT = int(os.environ.get('SHIM_PORT', '8080'))
+    UP_HOST = '127.0.0.1'
+    UP_PORT = int(os.environ.get('BASALT_PORT', '8081'))
+    HOP = {'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
+           'te', 'trailers', 'transfer-encoding', 'upgrade', 'content-length'}
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *args):
+            pass
+
+        def _send(self, code, body, ctype='application/json'):
+            self.send_response(code)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _health(self):
+            try:
+                with urllib.request.urlopen('http://%s:%d/health' % (UP_HOST, UP_PORT), timeout=3) as r:
+                    d = json.load(r)
+                loaded = bool(d.get('loaded'))
+                body = json.dumps({'status': 'ok' if loaded else 'loading', 'loaded': loaded,
+                                   'service': 'basalt', 'model': d.get('model')})
+                self._send(200 if loaded else 503, body.encode())
+            except Exception:
+                self._send(503, json.dumps({'status': 'starting', 'loaded': False}).encode())
+
+        def _proxy(self):
+            if self.path.partition('?')[0] == '/health':
+                return self._health()
+            length = int(self.headers.get('Content-Length') or 0)
+            body = self.rfile.read(length) if length else None
+            headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+            conn = http.client.HTTPConnection(UP_HOST, UP_PORT, timeout=1800)
+            sent_headers = False
+            try:
+                conn.request(self.command, self.path, body=body, headers=headers)
+                resp = conn.getresponse()
+                self.send_response(resp.status, resp.reason)
+                for k, v in resp.getheaders():
+                    if k.lower() in HOP:
+                        continue
+                    self.send_header(k, v)
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                sent_headers = True
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except Exception as exc:
+                if not sent_headers:
+                    try:
+                        self._send(502, json.dumps({'error': {'type': 'proxy_error',
+                                                              'message': str(exc)}}).encode())
+                    except Exception:
+                        pass
+            finally:
+                conn.close()
+                self.close_connection = True
+
+        do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = _proxy
+
+    def main():
+        ThreadingHTTPServer(('0.0.0.0', SHIM_PORT), Handler).serve_forever()
+
+    if __name__ == '__main__':
+        main()
+  prepare-basalt.py: |
+    #!/usr/bin/env python3
+    """Prepare and start basalt serve.
+
+    Link what llm-init downloaded: a .basalt pack is linked straight into
+    /data/models; .gguf files (shards, plus a vision projector named *mmproj*)
+    are converted to one pack with the image's tools/convert/convert.py. Write
+    the v2 config with the public MODEL_NAME as the model alias, then exec
+    basalt serve. ENGINE_ARGS tokens go to the serve command line; they come
+    last, so a repeated chart-managed flag (e.g. --max-context) is overridden.
+    """
+    import fnmatch
+    import hashlib
+    import json
+    import os
+    import re
+    import shlex
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    HF_HUB = Path(os.environ.get('HF_HUB_CACHE', '/cache/hf/hub'))
+    DATA = Path(os.environ.get('BASALT_DATA', '/data'))
+    MODELS = DATA / 'models'
+    CONVERT = '/opt/basalt/tools/convert/convert.py'
+    ENGINE_BIN = '/opt/basalt/bin/basalt'
+
+    # The chart owns files, networking, the alias and the port.
+    MANAGED = {'--config', '--host', '--port', '--model', '--alias', '--gpu', '--gpu-mode',
+               '--mock-engine', '--script', '--engine-bin', '--api-key', '--api-key-file',
+               '--allowed-host', '--cors-origin'}
+    COMMIT = re.compile(r'[0-9a-f]{40}')
+
+
+    def parse_model_source(raw):
+        """(repo, revision, include patterns) for each hf:// segment of MODEL_SOURCE."""
+        out = []
+        for segment in (raw or '').split(','):
+            tokens = shlex.split(segment.strip())
+            if not tokens or not tokens[0].startswith('hf://'):
+                continue
+            repo, revision, includes = tokens[0][len('hf://'):].strip('/'), None, []
+            k = 1
+            while k < len(tokens):
+                if tokens[k] in ('--revision', '--include') and k + 1 < len(tokens):
+                    if tokens[k] == '--revision':
+                        revision = tokens[k + 1]
+                    else:
+                        includes.append(tokens[k + 1])
+                    k += 2
+                else:
+                    k += 1
+            out.append((repo, revision, includes))
+        return out
+
+
+    def snapshot_dir(repo, revision):
+        base = HF_HUB / ('models--' + repo.replace('/', '--'))
+        ref = revision or 'main'
+        if not COMMIT.fullmatch(ref):
+            try:
+                ref = (base / 'refs' / ref).read_text(encoding='utf-8').strip()
+            except OSError:
+                return None
+        snap = base / 'snapshots' / ref
+        return snap if snap.is_dir() else None
+
+
+    def snapshot_files(snap, includes=()):
+        found = []
+        for path in sorted(snap.rglob('*')):
+            if path.is_dir() or not path.exists():
+                continue
+            rel = path.relative_to(snap).as_posix()
+            if includes and not any(fnmatch.fnmatch(rel, pat) for pat in includes):
+                continue
+            found.append((rel, path))
+        return found
+
+
+    def repo_of_snapshot(path):
+        """(owner--repo, snapshot dir) for a path inside the HF cache, else None."""
+        for parent in [Path(path), *Path(path).parents]:
+            if parent.parent.name == 'snapshots' and parent.parent.parent.name.startswith('models--'):
+                return parent.parent.parent.name[len('models--'):], parent
+        return None
+
+
+    def downloaded_files(model_path, model_source):
+        """(owner--repo, path in the repository, file) for everything MODEL_SOURCE downloaded.
+
+        The directory llm-init handed off is always included, so a source this
+        parser cannot resolve still leaves the main files in place.
+        """
+        files = {}
+        for repo, revision, includes in parse_model_source(model_source):
+            snap = snapshot_dir(repo, revision)
+            found = snapshot_files(snap, includes) if snap is not None else []
+            if not found:
+                print(f'[basalt] MODEL_SOURCE hf://{repo}: no downloaded files found in {HF_HUB}', flush=True)
+            for rel, path in found:
+                files[(repo.replace('/', '--'), rel)] = path
+        handoff = Path(model_path)
+        folder = handoff.parent if handoff.is_file() else handoff
+        owner = repo_of_snapshot(folder)
+        if folder.is_dir():
+            for path in sorted(folder.iterdir()):
+                if path.is_dir() or not path.exists():
+                    continue
+                if owner is not None:
+                    repo, snap = owner
+                    files.setdefault((repo, path.relative_to(snap).as_posix()), path)
+                else:
+                    files.setdefault(('local', path.name), path)
+        if not files:
+            raise ValueError(f'No downloaded files under {folder}. MODEL_SOURCE must download the model files.')
+        return [(repo, rel, path) for (repo, rel), path in sorted(files.items())]
+
+
+    def main():
+        name = (os.environ.get('MODEL_NAME') or '').strip()
+        if not name:
+            raise ValueError('MODEL_NAME is empty')
+        kv = (os.environ.get('BASALT_KV') or 'fp16').strip()
+        max_ctx = (os.environ.get('BASALT_MAX_CONTEXT') or '262144').strip()
+        vision = (os.environ.get('BASALT_VISION') or 'off').strip().lower()
+        port = (os.environ.get('BASALT_PORT') or '8081').strip()
+
+        files = downloaded_files(os.environ['MODEL_PATH'], os.environ.get('MODEL_SOURCE', ''))
+        packs = [(rel, p) for _, rel, p in files if rel.lower().endswith('.basalt')]
+        ggufs = [(rel, p) for _, rel, p in files if rel.lower().endswith('.gguf')]
+        mmproj = next((p for rel, p in ggufs if 'mmproj' in Path(rel).name.lower()), None)
+        shards = sorted((p for rel, p in ggufs if 'mmproj' not in Path(rel).name.lower()), key=lambda p: p.name)
+
+        MODELS.mkdir(parents=True, exist_ok=True)
+        target = MODELS / (name + '.basalt')
+
+        if packs:
+            src = packs[0][1].resolve()
+            if len(packs) > 1:
+                print(f'[basalt] MODEL_SOURCE names {len(packs)} .basalt files; serving {packs[0][0]}', flush=True)
+            if not (target.is_symlink() and target.resolve() == src):
+                target.unlink(missing_ok=True)
+                target.symlink_to(src)
+            kind, inputs = 'pack', [src]
+            main_shard = None
+        elif shards:
+            multi = [p for p in shards if '-00001-of-' in p.name]
+            main_shard = multi[0] if multi else (shards[0] if len(shards) == 1 else None)
+            if main_shard is None:
+                raise ValueError('MODEL_SOURCE names %d gguf files with no -00001-of- shard: list the files of one build'
+                                 % len(shards))
+            kind, inputs = 'gguf', [p.resolve() for p in shards] + ([mmproj.resolve()] if mmproj else [])
+        else:
+            raise ValueError('MODEL_SOURCE downloaded no .basalt pack and no .gguf file')
+
+        stamp = hashlib.sha256(('\n'.join(f'{p} {p.stat().st_size}' for p in inputs)
+                                + '\nbasalt-prepare-v1 ' + str(os.stat(ENGINE_BIN).st_size)).encode()).hexdigest()
+        mark = Path(str(target) + '.prepare-stamp')
+        ready = target.is_symlink() or (target.is_file() and mark.is_file() and mark.read_text(encoding='utf-8').strip() == stamp)
+        if kind == 'gguf' and not ready:
+            if target.exists():
+                target.unlink()
+            cmd = [sys.executable, CONVERT, '--gguf', str(main_shard), '--out', str(target)]
+            if mmproj:
+                cmd += ['--mmproj', str(mmproj)]
+            print(f'[basalt] converting {len(shards)} gguf file(s) -> {target.name}', flush=True)
+            subprocess.run(cmd, check=True)
+            mark.write_text(stamp + '\n', encoding='utf-8')
+
+        config = {'version': 2,
+                  'models': [{'model': str(target), 'alias': name, 'gpu': '0', 'kv': kv}],
+                  'server': {'port': int(port)}}
+        tmp = DATA / 'basalt_config.json.tmp'
+        tmp.write_text(json.dumps(config, indent=2), encoding='utf-8')
+        tmp.replace(DATA / 'basalt_config.json')
+
+        user = shlex.split(os.environ.get('ENGINE_ARGS') or '')
+        for tok in user:
+            flag = tok.partition('=')[0]
+            if flag in MANAGED:
+                raise ValueError(f'{tok}: managed by the chart, not ENGINE_ARGS')
+
+        argv = ['basalt', 'serve', '--config', str(DATA / 'basalt_config.json'),
+                '--host', '0.0.0.0', '--port', port, '--allowed-host', '*',
+                '--max-context', max_ctx]
+        if vision not in ('off', ''):
+            argv += ['--vision', vision]
+        argv += user  # argparse takes the last occurrence: user flags win
+        print(f'[basalt] exec {" ".join(argv)}', flush=True)
+        os.execv(ENGINE_BIN, argv)
+
+
+    if __name__ == '__main__':
+        main()
+  basalt-healthcheck.sh: |
+    #!/bin/sh
+    set -eu
+    for cand in \
+        "${BASALT_PYTHON:-}" \
+        /opt/basalt/.venv/bin/python \
+        /opt/basalt/.venv/bin/python3 \
+        "$(command -v python3 2>/dev/null || true)"; do
+        if [ -n "$cand" ] && [ -f "$cand" ]; then
+            exec "$cand" /llm-init/wrappers/basalt-healthcheck.py
+        fi
+    done
+    exit 1
+  basalt-healthcheck.py: |
+    #!/usr/bin/env python3
+    import json
+    import os
+    import sys
+    import urllib.request
+
+
+    def healthy(state):
+        return isinstance(state, dict) and state.get('status') == 'ok' and state.get('loaded') is True
+
+
+    def main():
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        port = os.environ.get('SHIM_PORT', '8080')
+        try:
+            with opener.open('http://127.0.0.1:' + port + '/health', timeout=3) as response:
+                return 0 if healthy(json.load(response)) else 1
+        except (OSError, ValueError):
+            return 1
+
+
+    if __name__ == '__main__':
+        sys.exit(main())
