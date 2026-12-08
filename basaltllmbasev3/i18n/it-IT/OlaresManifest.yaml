@@ -1,0 +1,92 @@
+metadata:
+  description: Base del motore Basalt con un menu di pack di modelli jesdga — clonalo e scegli il modello che preferisci
+  title: Base del motore Basalt
+spec:
+  fullDescription: |
+    **Prima di iniziare**
+
+    Clona questo template per eseguire localmente un modello linguistico compatibile su una GPU
+    NVIDIA Blackwell. Seleziona i file del modello e assegnagli un nome pubblico, che i client
+    utilizzano nelle richieste compatibili con OpenAI.
+
+    **Cosa esegue Basalt**
+
+    [Basalt](https://github.com/jesdga95/basalt) serve il suo formato di pack nativo `.basalt` su
+    Blackwell (sm_120). Dalla versione 0.7.0 il motore condiviso elabora in batch continuo
+    Qwen3.8-Flash-Next, Qwen4-35B-A3B, Gemma 4, Inkling 2 Mini, DeepSeek-V4.1-Flash e Hy4-flash:
+    non esistono più i flag `--parallel`, `--batch` o `--slots`.
+
+    **Configurazione delle variabili d'ambiente**
+
+    - `MODEL_SOURCE`: scegli dal menu dei pack jesdga (ciascuno etichettato con la propria
+      dimensione) oppure digita `hf://<repo> --include <file>`. I pack precompilati (ad esempio
+      `hf://jesdga/Qwen4-35B-A3B-Basalt --include Qwen4-35B-A3B-NVFP4.basalt`) vengono serviti
+      direttamente. Le build GGUF vengono convertite una sola volta al primo avvio: elenca tutti
+      gli shard di una build e un proiettore di visione il cui nome contiene `mmproj` quando il
+      pack deve accettare immagini. Ripeti la sorgente, separata da virgole senza spazi, quando una
+      build è composta da più file. Uno snapshot fissato aggiunge `--revision <sha>` a ciascun
+      segmento.
+    - `MODEL_NAME`: l'id pubblico del modello e l'alias OpenAI, ad esempio `swift-iq3s`. Basalt
+      riporta esattamente questo nome su `/v1/models`.
+    - `MODEL_MODE`: `chat`.
+    - `MODEL_SUPPORTS`: Vision / Tools / Thinking / None. Vision attiva il lettore di immagini del
+      motore (`--vision dynamic`). Vision richiede un pack che includa un proiettore di visione
+      (mmproj): impostalo per il modello, non per la famiglia.
+    - `ENGINE_ARGS`: flag aggiuntivi di `basalt serve`, ad esempio
+      `--max-context 131072 --grammar off`. Vengono aggiunti per ultimi, quindi hanno la
+      precedenza sui valori predefiniti della chart. File, host, porta, alias, GPU e rete sono
+      gestiti dalla chart e vengono rifiutati qui.
+    - `LOG_LEVEL`: `debug`, `info`, `warn` o `error`.
+    - `BASALT_KV`: precisione della cache KV. Mantieni `fp16` (impostazione predefinita del motore,
+      accettata da ogni modello); `int8`, `nvfp4`, `q4_0`, `k8v4` e `fp8` solo per i modelli la cui
+      documentazione li prevede, poiché il motore li rifiuta per gli altri.
+    - Posizionamento degli expert: `--resident-experts` esiste solo sui modelli MoE di classe Qwen4.
+      Aggiungilo tramite `ENGINE_ARGS` per quelli; per tutti gli altri modelli omettilo, il motore
+      posiziona gli expert da sé.
+    - `BASALT_MAX_CONTEXT`: finestra di contesto, da 32768 a 262144 (predefinito 262144; oltre
+      32768 i livelli KV elastici spostano la KV delle sessioni inattive nella RAM).
+    - `BASALT_REQUIRED_GPU_MEMORY`: quota di VRAM, da `1Gi` a `23Gi`. Imposta `nvidia.com/gpumem` in
+      MiB.
+    - `BASALT_MEMORY_LIMIT`: memoria del container, da `2Gi` a `84Gi`. La richiesta di memoria è
+      fissa a `2Gi`.
+    - `BASALT_CPU_LIMIT`: CPU per il motore, da 1 a 20 core. La richiesta di CPU è fissa a 200m.
+
+    **Esempi**
+
+    - Pack precompilato: `MODEL_SOURCE` = `hf://jesdga/Qwen4-35B-A3B-Basalt --include Qwen4-35B-A3B-NVFP4.basalt`, `MODEL_NAME` = `qwen4-35b-a3b`, `MODEL_SUPPORTS` = `vision,tools`.
+    - Conversione GGUF (Swift 1.5 Qwen3.8-Flash-Next IQ3_S): `MODEL_SOURCE` = `hf://ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf,Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf`.
+      Il primo avvio richiede una conversione di decine di minuti; il pack sopravvive ai riavvii.
+
+    **Come funziona**
+
+    `llm-init` scarica nella cache Hugging Face condivisa i file indicati da `MODEL_SOURCE` e scrive
+    il marcatore di disponibilità. Il container Basalt attende quel marcatore, collega un pack
+    (oppure converte i file GGUF in un unico pack con il convertitore incluso nell'immagine),
+    scrive la configurazione v2 con il tuo nome pubblico come alias del modello e avvia
+    `basalt serve`. I due container condividono lo stato di esecuzione tramite Common e possono
+    essere eseguiti su nodi diversi.
+
+    **Componenti e accesso**
+
+    - **Basalt** (porta 8080): l'API del motore, compatibile con OpenAI e con Anthropic, oltre
+      all'interfaccia web integrata. L'ingresso Basalt UI apre questa porta e non attende il
+      completamento del caricamento dei pesi.
+    - **llm-init** (porta 8090): scarica il modello, mostra l'avanzamento e fornisce l'API
+      compatibile con OpenAI, con proxy verso Basalt.
+
+    **Acceleratore**
+
+    Solo NVIDIA CUDA 13, Blackwell (sm_120). Imposta `BASALT_REQUIRED_GPU_MEMORY` sulla quota di
+    VRAM.
+
+    **Archiviazione dei modelli**
+
+    I file dei pesi si trovano in `appCommon/huggingface`, montato in sola lettura nel motore. Ogni
+    clone scrive i propri pack e la propria configurazione in
+    `appCommon/huggingface/basalt-data/<release>`. Una conversione GGUF legge e scrive decine di
+    GiB; il pack sopravvive ai riavvii dell'app.
+
+    **Suggerimenti sulle risorse**
+
+    - Prima dell'uso, aumenta la memoria e la quota GPU in base al modello. Un modello di grandi
+      dimensioni non si avvia con i valori predefiniti ridotti della chart.

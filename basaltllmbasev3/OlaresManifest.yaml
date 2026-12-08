@@ -1,0 +1,324 @@
+olaresManifest.version: '0.12.0'
+olaresManifest.type: app
+apiVersion: 'v3'
+metadata:
+  name: basaltllmbasev3
+  icon: https://cdn.olares.com/images/2026/12/e5f86fe5c004ff01d26e543d816d698d.png
+  description: "Basalt engine base with a menu of jesdga model packs — clone it and pick the model you want"
+  appid: basaltllmbasev3
+  title: Basalt Engine Base
+  version: '0.2.1'
+  categories:
+    - AI
+    - models
+  tags:
+    - engine
+sharedEntrances:
+  - name: basaltllmbasev3
+    host: sharedentrances-api
+    port: 0
+    title: Basalt Engine Base
+    invisible: true
+    authLevel: internal
+    icon: https://cdn.olares.com/images/2026/12/e5f86fe5c004ff01d26e543d816d698d.png
+entrances:
+  - name: basaltclient
+    port: 8090
+    host: download-svc
+    title: Basalt Engine Base
+    icon: https://cdn.olares.com/images/2026/12/e5f86fe5c004ff01d26e543d816d698d.png
+    openMethod: window
+    authLevel: internal
+  - name: basaltui
+    port: 8080
+    # Keep the route available without blocking initialization on model loading.
+    skip: true
+    host: basalt
+    title: Basalt UI
+    icon: https://cdn.olares.com/images/2026/12/e5f86fe5c004ff01d26e543d816d698d.png
+    openMethod: window
+    authLevel: internal
+#   basaltllmbasev3 — engine Deployment (== appid / Release.Name)
+#   llminit         — llm-init / entrance Deployment
+workloadReplicas:
+  basaltllmbasev3: 1
+  llminit: 1
+spec:
+  onlyAdmin: true
+  versionName: '0.7.1'
+  featuredImage: https://cdn.olares.com/images/2026/12/00eb670baa009033fa5f38dfaef82b94.png
+  fullDescription: |
+    **Before you begin**
+
+    Clone this template to run a compatible language model locally on an NVIDIA Blackwell GPU. Select the model files and give the model a public name, which clients use in OpenAI-compatible requests.
+
+    **What Basalt runs**
+
+    [Basalt](https://github.com/jesdga95/basalt) serves its native `.basalt` pack format on Blackwell (sm_120). Since 0.7.0 the shared engine continuously batches Qwen3.8-Flash-Next, Qwen4-35B-A3B, Gemma 4, Inkling 2 Mini, DeepSeek-V4.1-Flash and Hy4-flash — there is no `--parallel`, `--batch` or `--slots` flag any more.
+
+    **Environment variable setup**
+
+    - `MODEL_SOURCE`: pick from the menu of jesdga packs (each labeled with its size) or type `hf://<repo> --include <file>`. Prebuilt packs (for example `hf://jesdga/Qwen4-35B-A3B-Basalt --include Qwen4-35B-A3B-NVFP4.basalt`) are served directly. GGUF builds are converted once on first start: list every shard of one build, and a vision projector with a name containing `mmproj` when the pack should take images. Repeat the source, separated by commas without spaces, when a build has several files. A pinned snapshot adds `--revision <sha>` on each segment.
+    - `MODEL_NAME`: the public model id and OpenAI alias, for example `swift-iq3s`. Basalt reports exactly this name on `/v1/models`.
+    - `MODEL_MODE`: `chat`.
+    - `MODEL_SUPPORTS`: Vision / Tools / Thinking / None. Vision turns the engine's image reader on (`--vision dynamic`). Vision needs a pack that ships a vision projector (mmproj); set it for the model, not for the family.
+    - `ENGINE_ARGS`: extra `basalt serve` flags, such as `--max-context 131072 --grammar off`. They are appended last, so they override the chart's defaults. Files, host, port, alias, GPU and networking are managed by the chart and rejected here.
+    - `LOG_LEVEL`: `debug`, `info`, `warn`, or `error`.
+    - `BASALT_KV`: KV cache precision. Keep `fp16` (the engine default, accepted by every model); `int8`, `nvfp4`, `q4_0`, `k8v4` and `fp8` only for models documented to take them, since the engine refuses them for the rest.
+    - Expert placement: `--resident-experts` exists only on Qwen4-class MoE models. Add it through `ENGINE_ARGS` for those; for every other model leave it out, the engine places experts itself.
+    - `BASALT_MAX_CONTEXT`: context window, 32768 to 262144 (default 262144; above 32768 the elastic KV tiers idle sessions' KV to RAM).
+    - `BASALT_REQUIRED_GPU_MEMORY`: VRAM quota from `1Gi` to `23Gi`. Sets `nvidia.com/gpumem` in MiB.
+    - `BASALT_MEMORY_LIMIT`: container memory, `2Gi` to `84Gi`. The memory request is fixed at `2Gi`.
+    - `BASALT_CPU_LIMIT`: CPU for the engine, 1 to 20 cores. The CPU request is fixed at 200m.
+
+    **Examples**
+
+    - Prebuilt pack: `MODEL_SOURCE` = `hf://jesdga/Qwen4-35B-A3B-Basalt --include Qwen4-35B-A3B-NVFP4.basalt`, `MODEL_NAME` = `qwen4-35b-a3b`, `MODEL_SUPPORTS` = `vision,tools`.
+    - GGUF conversion (Swift 1.5 Qwen3.8-Flash-Next IQ3_S): `MODEL_SOURCE` = `hf://ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf,Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf`. First start converts for tens of minutes; the pack survives restarts.
+
+    **How it works**
+
+    `llm-init` downloads the files named by `MODEL_SOURCE` into the shared Hugging Face cache and writes the ready mark. The Basalt container waits for that mark, links a pack (or converts the GGUF files to one pack with the image's converter), writes the v2 config with your public name as the model alias, and starts `basalt serve`. The two containers share run state through Common and can run on different nodes.
+
+    **Components and access**
+
+    - **Basalt** (port 8080): the engine API — OpenAI-compatible, Anthropic-compatible, and the built-in web UI. The Basalt UI entrance opens this port and does not wait for the weights to finish loading.
+    - **llm-init** (port 8090): downloads the model, shows progress, and provides the OpenAI-compatible API, proxying to Basalt.
+
+    **Accelerator**
+
+    NVIDIA CUDA 13, Blackwell (sm_120) only. Set `BASALT_REQUIRED_GPU_MEMORY` to the VRAM quota.
+
+    **Model storage**
+
+    Weight files live in `appCommon/huggingface`, mounted read-only in the engine. Each clone writes its packs and config under `appCommon/huggingface/basalt-data/<release>`. A GGUF conversion reads and writes tens of GiB; the pack survives app restarts.
+
+    **Resource tips**
+
+    - Raise memory and GPU quota to the model before use. A large model will not start on the chart's small defaults.
+  developer: jesdga95
+  website: https://github.com/jesdga95/basalt
+  sourceCode: https://github.com/jesdga95/basalt
+  submitter: mushrxxm
+  locale:
+    - en-US
+    - zh-CN
+    - fr-FR
+    - de-DE
+    - es-ES
+    - it-IT
+    - ja-JP
+  license:
+    - text: MIT
+      url: https://github.com/jesdga95/basalt/blob/main/LICENSE
+
+  accelerator:
+    # nvidia — discrete GPU; BASALT_REQUIRED_GPU_MEMORY -> nvidia.com/gpumem (bare MiB)
+    - mode: nvidia
+      limitedCpu: "-1"
+      requiredCpu: "-1"
+      requiredDisk: 50Mi
+      limitedDisk: 500Gi
+      limitedMemory: "-1"
+      requiredMemory: "-1"
+      requiredGPUMemory: "-1"
+      limitedGPUMemory: "-1"
+  supportArch:
+    - amd64
+  runAsUser: false
+permission:
+  appCache: true
+  appData: true
+  appCommon: true
+options:
+  apiTimeout: 0
+  LLMGatewaySupported: true
+  allowMultipleInstall: true
+  shared: true
+  templateOnly: true
+  dependencies:
+    - name: olares
+      version: '>=1.12.7-0'
+      type: system
+envs:
+  - envName: MODEL_SOURCE
+    required: true
+    type: string
+    editable: true
+    applyOnChange: true
+    default: ""
+    description: "Pick a pack from the menu (sizes in GiB) or type any hf://<repo> --include <file> source. Packs above roughly 160 GiB exceed a typical free disk on this machine. Each segment may add --include <file or glob>, --exclude <glob>, and --revision <sha>; GGUF builds are converted to a pack on first start, .basalt packs are served directly."
+    regex: '^(?=.{0,8192}$)hf://[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}(?:[ ]+--(?:include|exclude)[ ]+[A-Za-z0-9._*?/+\[\]-]+|[ ]+--revision[ ]+[A-Za-z0-9._/-]+)*(?:,hf://[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}(?:[ ]+--(?:include|exclude)[ ]+[A-Za-z0-9._*?/+\[\]-]+|[ ]+--revision[ ]+[A-Za-z0-9._/-]+)*)*$'
+    options:
+    - title: "Qwen4-35B-A3B NVFP4 (32 GiB)"
+      value: "hf://jesdga/Qwen4-35B-A3B-Basalt --include Qwen4-35B-A3B-NVFP4.basalt"
+    - title: "Qwen3.8 Flash-Next UD-IQ1_S (65.6 GiB)"
+      value: "hf://jesdga/Qwen3.8-Flash-Next-Basalt --include Qwen3.8-FN-UD-IQ1_S.basalt"
+    - title: "Qwen3.8 Flash-Next UD-IQ1_M (67.1 GiB)"
+      value: "hf://jesdga/Qwen3.8-Flash-Next-Basalt --include Qwen3.8-FN-UD-IQ1_M.basalt"
+    - title: "Qwen3.8 Flash-Next UD-IQ2_XS (74.4 GiB)"
+      value: "hf://jesdga/Qwen3.8-Flash-Next-Basalt --include Qwen3.8-FN-UD-IQ2_XS.basalt"
+    - title: "Qwen3.8 Flash-Next UD-IQ3_XXS (81.6 GiB)"
+      value: "hf://jesdga/Qwen3.8-Flash-Next-Basalt --include Qwen3.8-FN-UD-IQ3_XXS.basalt"
+    - title: "Qwen3.8 Flash-Next UD-IQ4_XS (90.9 GiB)"
+      value: "hf://jesdga/Qwen3.8-Flash-Next-Basalt --include Qwen3.8-FN-UD-IQ4_XS.basalt"
+    - title: "Qwen3.8 Flash-Next UD-Q4_K_XL (107.4 GiB)"
+      value: "hf://jesdga/Qwen3.8-Flash-Next-Basalt --include Qwen3.8-FN-UD-Q4_K_XL.basalt"
+    - title: "Qwen3.8 Flash-Next NVFP4-DQ6_K (122.6 GiB)"
+      value: "hf://jesdga/Qwen3.8-Flash-Next-Basalt --include Qwen3.8-FN-NVFP4-DQ6_K.basalt"
+    - title: "Qwen3.8 Flash-Next NVFP4-DQ8 (123.3 GiB)"
+      value: "hf://jesdga/Qwen3.8-Flash-Next-Basalt --include Qwen3.8-FN-NVFP4-DQ8.basalt"
+    - title: "Qwen3.8 Flash-Next UD-Q5_K_XL (151.1 GiB)"
+      value: "hf://jesdga/Qwen3.8-Flash-Next-Basalt --include Qwen3.8-FN-UD-Q5_K_XL.basalt"
+    - title: "Qwen3.8 Flash-Next UD-Q6_K_XL (161.3 GiB)"
+      value: "hf://jesdga/Qwen3.8-Flash-Next-Basalt --include Qwen3.8-FN-UD-Q6_K_XL.basalt"
+    - title: "Qwen3.8 Flash-Next Q8_0 (179.0 GiB)"
+      value: "hf://jesdga/Qwen3.8-Flash-Next-Basalt --include Qwen3.8-FN-Q8_0.basalt"
+    - title: "Qwen3.6-35B-A3B NVFP4 (21.1 GiB)"
+      value: "hf://jesdga/Qwen3.6-35B-A3B-Basalt --include Qwen3.6-35B-A3B-NVFP4.basalt"
+    - title: "Qwen3.8-27B QUASAR NVFP4 (19.7 GiB)"
+      value: "hf://jesdga/Qwen3.8-27B-Basalt --include Qwen3.8-27B-QUASAR-NVFP4.basalt"
+    - title: "Gemma-4-12B-it F8 (13.4 GiB)"
+      value: "hf://jesdga/Gemma-4-Basalt --include Gemma-4-12B-it-F8.basalt"
+    - title: "Gemma-4-26B-A4B-it NVFP4 F8 (17.2 GiB)"
+      value: "hf://jesdga/Gemma-4-Basalt --include Gemma-4-26B-A4B-it-NVFP4-F8.basalt"
+    - title: "Gemma-4-31B-it NVFP4 F8 (24.3 GiB)"
+      value: "hf://jesdga/Gemma-4-Basalt --include Gemma-4-31B-it-NVFP4-F8.basalt"
+    - title: "Inkling-2-Mini NVFP4 MX8 (18.3 GiB)"
+      value: "hf://jesdga/Inkling-2-Mini-Basalt --include Inkling-2-Mini-NVFP4-MX8.basalt"
+    - title: "Hy4-flash NVFP4 (147.8 GiB)"
+      value: "hf://jesdga/Hy4-flash-Basalt --include Hy4-flash-NVFP4.basalt"
+    - title: "DeepSeek-V4.1-Flash UD-IQ1_M (242.1 GiB)"
+      value: "hf://jesdga/DeepSeek-V4.1-Flash-1017-Basalt --include DeepSeek-V4.1-Flash-1017-UD-IQ1_M.basalt"
+    - title: "DeepSeek-V4.1-Flash UD-IQ2_XXS (265.9 GiB)"
+      value: "hf://jesdga/DeepSeek-V4.1-Flash-1017-Basalt --include DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS.basalt"
+    - title: "DeepSeek-V4.1-Flash NVFP4 (399.0 GiB)"
+      value: "hf://jesdga/DeepSeek-V4.1-Flash-1017-Basalt --include DeepSeek-V4.1-Flash-1017-NVFP4.basalt"
+  - envName: MODEL_NAME
+    required: true
+    type: string
+    editable: true
+    applyOnChange: true
+    description: "Example: swift-iq3s. Public model id and OpenAI alias: 1 to 128 lowercase letters, digits, dot, underscore, or hyphen, starting with a letter or digit."
+    regex: '^[a-z0-9][a-z0-9._-]{0,127}$'
+  - envName: MODEL_MODE
+    required: true
+    type: string
+    editable: true
+    applyOnChange: true
+    default: chat
+    options:
+    - title: Chat
+      value: chat
+  - envName: MODEL_SUPPORTS
+    required: true
+    default: ""
+    type: string
+    editable: true
+    applyOnChange: true
+    multiSelect: true
+    splitter: ","
+    options:
+    - title: Vision
+      value: vision
+    - title: Tools
+      value: tools
+    - title: Thinking
+      value: thinking
+    - title: None
+      value: none
+    description: "Capabilities to publish on the model card. Vision also turns the engine image reader on (--vision dynamic). Pick None alone when the model has no extra capabilities."
+  - envName: ENGINE_ARGS
+    required: false
+    default: ""
+    type: string
+    editable: true
+    applyOnChange: true
+    description: "Example: --max-context 131072 --grammar off. Up to 1024 characters of --option and value tokens separated by spaces; no quotes or shell characters. Appended after the chart's flags, so a repeated flag overrides. Files, host, port, alias, GPU, API keys and networking are managed by the chart and rejected here."
+    regex: '^(?=[ -~]{0,1024}$)(?!.*(?:^|[ ])--(?:config|host|port|model|alias|gpus?|gpu-mode|gpu-share|mock-engine|script|engine-bin|api-key|api-key-file|allowed-host|cors-origin)(?:[ =]|$))[ ]*(?:(?:--[a-z0-9][a-z0-9-]*(?:=-?[A-Za-z0-9._:,/+@%][A-Za-z0-9._:,/+@%-]*)?)(?:[ ]+-?[A-Za-z0-9._:,/+@%][A-Za-z0-9._:,/+@%-]*)?)*[ ]*$'
+  - envName: LOG_LEVEL
+    required: false
+    type: string
+    editable: true
+    applyOnChange: true
+    default: "info"
+    options:
+    - title: Debug
+      value: debug
+    - title: Info
+      value: info
+    - title: Warn
+      value: warn
+    - title: Error
+      value: error
+  - envName: HF_ENDPOINT
+    required: false
+    applyOnChange: true
+    valueFrom:
+      envName: OLARES_SYSTEM_HUGGINGFACE_SERVICE
+  - envName: HF_TOKEN
+    required: false
+    applyOnChange: true
+    valueFrom:
+      envName: OLARES_SYSTEM_HUGGINGFACE_TOKEN
+  - envName: BASALT_KV
+    required: true
+    type: string
+    editable: true
+    applyOnChange: true
+    default: fp16
+    options:
+    - title: fp16
+      value: fp16
+    - title: int8
+      value: int8
+    - title: nvfp4
+      value: nvfp4
+    - title: fp8
+      value: fp8
+    description: "KV cache precision. fp16 is the engine default and is accepted by every model. int8, nvfp4, q4_0, k8v4 and fp8 save memory only on models whose attention supports them: the engine refuses the others at start, so pick them from the model's own documentation."
+  - envName: BASALT_MAX_CONTEXT
+    required: true
+    type: string
+    editable: true
+    applyOnChange: true
+    default: "262144"
+    description: "Context window, 32768 to 262144. Above 32768 the engine's elastic KV tiers idle sessions' KV to RAM. Override with --max-context in ENGINE_ARGS."
+    regex: '^(?:3[2-9][0-9]{3}|[4-9][0-9]{4}|1[0-9]{5}|2[0-5][0-9]{5}|26[0-1][0-9]{4}|262[0-1][0-9]{3}|2621[0-3][0-9]|26214[0-4])$'
+  - envName: BASALT_CPU_REQUEST
+    required: true
+    default: "200m"
+    type: string
+    editable: false
+    applyOnChange: false
+    description: "CPU request for the Basalt engine, fixed at 200m. The engine can use up to BASALT_CPU_LIMIT."
+    regex: '^(?:[1-9]|1[0-9]|20|[1-9][0-9]{2,3}m|1[0-9]{4}m|20000m)$'
+  - envName: BASALT_MEMORY_REQUEST
+    required: true
+    default: "2Gi"
+    type: string
+    editable: false
+    applyOnChange: false
+    description: "Container memory request for the Basalt engine, fixed at 2Gi so the app schedules beside other apps. The engine can use up to BASALT_MEMORY_LIMIT."
+    regex: '^(?:(?:[1-9]|[1-7][0-9]|8[0-4])Gi|(?:51[2-9]|5[2-9][0-9]|[6-9][0-9]{2}|[1-9][0-9]{3}|[1-7][0-9]{4}|8[0-5][0-9]{3}|8600[0-9]|8601[0-6])Mi)$'
+  - envName: BASALT_CPU_LIMIT
+    required: true
+    type: int
+    editable: true
+    applyOnChange: true
+    description: "CPU limit for the Basalt engine: a whole number of cores from 1 to 20 (for example 19). Saving this relaunches the engine."
+    regex: '^(?:[1-9]|1[0-9]|20)$'
+  - envName: BASALT_MEMORY_LIMIT
+    required: true
+    type: string
+    editable: true
+    applyOnChange: true
+    description: "Container memory limit, 2Gi to 84Gi or 2048Mi to 86016Mi. Include weights, KV cache, and runtime. Example: 80Gi."
+    regex: '^(?:(?:[2-9]|[1-7][0-9]|8[0-4])Gi|(?:204[89]|20[5-9][0-9]|2[1-9][0-9]{2}|[3-9][0-9]{3}|[1-7][0-9]{4}|8[0-5][0-9]{3}|8600[0-9]|8601[0-6])Mi)$'
+  - envName: BASALT_REQUIRED_GPU_MEMORY
+    required: true
+    type: string
+    editable: true
+    applyOnChange: true
+    description: "GPU memory quota: 1Gi to 23Gi, or 1024 to 23552 MiB written as 8192 or 8192Mi. Sets nvidia.com/gpumem in MiB."
+    regex: '^(?:(?:[1-9]|1[0-9]|2[0-3])Gi|(?:102[4-9]|10[3-9][0-9]|1[1-9][0-9]{2}|[2-9][0-9]{3}|1[0-9]{4}|2[0-2][0-9]{3}|23[0-4][0-9]{2}|235[0-4][0-9]|2355[0-2])(?:Mi)?)$'

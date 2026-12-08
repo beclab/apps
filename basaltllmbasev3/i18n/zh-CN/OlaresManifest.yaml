@@ -1,0 +1,53 @@
+metadata:
+  description: Basalt 引擎基座，内置 jesdga 模型包菜单 —— 克隆后选择你需要的模型
+  title: Basalt 引擎基座
+spec:
+  fullDescription: |
+    **开始使用之前**
+
+    克隆本模板，即可在 NVIDIA Blackwell GPU 上以本地方式运行一个兼容的语言模型。选择模型文件，并为模型指定一个对外公开的名称，客户端会在 OpenAI 兼容的请求中使用该名称。
+
+    **Basalt 支持的模型与运行方式**
+
+    [Basalt](https://github.com/jesdga95/basalt) 在 Blackwell（sm_120）上提供其原生的 `.basalt` 权重包格式。自 0.7.0 起，共享引擎会对 Qwen3.8-Flash-Next、Qwen4-35B-A3B、Gemma 4、Inkling 2 Mini、DeepSeek-V4.1-Flash 和 Hy4-flash 持续进行批量调度 —— 不再有 `--parallel`、`--batch` 或 `--slots` 这些标志。
+
+    **环境变量设置**
+
+    - `MODEL_SOURCE`：从 jesdga 模型包菜单中选择（每个包都标明了体积），或输入 `hf://<repo> --include <file>`。预建权重包（例如 `hf://jesdga/Qwen4-35B-A3B-Basalt --include Qwen4-35B-A3B-NVFP4.basalt`）会被直接提供服务。GGUF 构建会在首次启动时转换一次：请列出同一构建的全部分片，如果希望该权重包能够接收图片，还要附带一个名称中包含 `mmproj` 的视觉投影器。当一个构建包含多个文件时，请重复写出来源，用不带空格的逗号分隔。要把模型固定到某个快照，在每一段后面加上 `--revision <sha>`。
+    - `MODEL_NAME`：公开的模型 id 与 OpenAI 别名，例如 `swift-iq3s`。Basalt 在 `/v1/models` 上报告的名称与它完全一致。
+    - `MODEL_MODE`：`chat`。
+    - `MODEL_SUPPORTS`：Vision / Tools / Thinking / None。Vision 会打开引擎的图片读取能力（`--vision dynamic`）。Vision 需要权重包附带视觉投影器（mmproj）；请按具体模型设置，而不是按模型系列设置。
+    - `ENGINE_ARGS`：追加给 `basalt serve` 的额外标志，例如 `--max-context 131072 --grammar off`。它们被追加在最后，因此会覆盖 chart 的默认值。文件、主机、端口、别名、GPU 与网络均由 chart 管理，在这里填写会被拒绝。
+    - `LOG_LEVEL`：`debug`、`info`、`warn` 或 `error`。
+    - `BASALT_KV`：KV 缓存精度。请保留 `fp16`（引擎默认值，所有模型都接受）；`int8`、`nvfp4`、`q4_0`、`k8v4` 与 `fp8` 仅用于文档明确支持它们的模型，因为引擎会拒绝其他模型使用它们。
+    - 专家放置：`--resident-experts` 仅存在于 Qwen4 系列 MoE 模型。这类模型请通过 `ENGINE_ARGS` 添加；其他模型请不要添加，引擎会自行放置专家。
+    - `BASALT_MAX_CONTEXT`：上下文窗口，32768 到 262144（默认 262144；高于 32768 时，弹性 KV 分级会把空闲会话的 KV 下沉到内存）。
+    - `BASALT_REQUIRED_GPU_MEMORY`：显存配额，范围为 `1Gi` 到 `23Gi`。该设置会以 MiB 为单位写入 `nvidia.com/gpumem`。
+    - `BASALT_MEMORY_LIMIT`：容器内存，`2Gi` 到 `84Gi`。内存请求量固定为 `2Gi`。
+    - `BASALT_CPU_LIMIT`：分配给引擎的 CPU，1 到 20 核。CPU 请求量固定为 200m。
+
+    **配置示例**
+
+    - 预建权重包：`MODEL_SOURCE` = `hf://jesdga/Qwen4-35B-A3B-Basalt --include Qwen4-35B-A3B-NVFP4.basalt`，`MODEL_NAME` = `qwen4-35b-a3b`，`MODEL_SUPPORTS` = `vision,tools`。
+    - GGUF 转换（Swift 1.5 Qwen3.8-Flash-Next IQ3_S）：`MODEL_SOURCE` = `hf://ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF --include Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf,Swift-Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf`。首次启动的转换需要几十分钟；转换出的权重包在重启后仍然保留。
+
+    **工作原理**
+
+    `llm-init` 会把 `MODEL_SOURCE` 指定的文件下载到共享的 Hugging Face 缓存中，并写入就绪标记。Basalt 容器等待该标记，然后链接一个权重包（或使用镜像自带的转换工具把 GGUF 文件转换为一个权重包），写入 v2 配置并把你填写的公开名称作为模型别名，最后启动 `basalt serve`。这两个容器通过 Common 共享运行状态，可以运行在不同的节点上。
+
+    **组件与访问方式**
+
+    - **Basalt**（端口 8080）：引擎 API —— 兼容 OpenAI、兼容 Anthropic，并内置 Web UI。Basalt UI 入口打开的就是这个端口，它不会等待权重加载完成。
+    - **llm-init**（端口 8090）：下载模型、显示下载进度，并提供兼容 OpenAI 的 API，把请求代理到 Basalt。
+
+    **加速卡**
+
+    仅支持 NVIDIA CUDA 13 与 Blackwell（sm_120）。请把 `BASALT_REQUIRED_GPU_MEMORY` 设置为所需的显存配额。
+
+    **模型存储**
+
+    权重文件保存在 `appCommon/huggingface` 中，在引擎内以只读方式挂载。每个克隆会把自己的权重包与配置写入 `appCommon/huggingface/basalt-data/<release>`。GGUF 转换会读写几十 GiB 的数据；转换出的权重包在应用重启后仍然保留。
+
+    **资源提示**
+
+    - 使用前请把内存与 GPU 配额调整到与模型相匹配的水平。大型模型在 chart 提供的较小默认值下无法启动。
