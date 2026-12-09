@@ -1,0 +1,91 @@
+# Replaces /etc/nginx/default.conf from the image; /run/server.sh copies it to
+# sites-enabled/web.conf and rewrites the ports at startup. Keep it in sync with
+# the image's default.conf whenever the image tag changes.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: macos-nginx
+  namespace: {{ .Release.Namespace }}
+data:
+  default.conf: |
+    server {
+
+        listen 8006 default_server;
+
+        autoindex on;
+        tcp_nodelay on;
+        server_tokens off;
+        absolute_redirect off;
+
+        error_log /dev/null;
+        access_log /dev/null;
+
+        auth_basic off;
+        auth_basic_user_file /etc/nginx/.htpasswd;
+
+        include /etc/nginx/mime.types;
+
+        gzip on;
+        gzip_vary on;
+        gzip_proxied any;
+        gzip_comp_level 5;
+        gzip_min_length 500;
+        gzip_disable "msie6";
+        gzip_types text/css text/javascript text/xml text/plain text/x-component application/javascript application/json application/xml application/rss+xml font/truetype font/opentype application/vnd.ms-fontobject image/svg+xml;
+
+        add_header Cache-Control "no-cache";
+
+        location / {
+
+          root /run/shm;
+
+          if ( -f /run/shm/index.html) {
+            break;
+          }
+
+          try_files /index.html @vnc;
+        }
+
+        location @vnc {
+
+          root /usr/share/novnc;
+          index vnc.html;
+
+        }
+
+        location /status {
+
+          proxy_http_version 1.1;
+
+          proxy_set_header Connection 'upgrade';
+          proxy_set_header Upgrade $http_upgrade;
+
+          proxy_buffering off;
+          proxy_read_timeout 3600s;
+          proxy_send_timeout 3600s;
+
+          proxy_pass http://127.0.0.1:8004/;
+        }
+
+        location /websockify {
+
+          proxy_http_version 1.1;
+
+          # QEMU's websocket handshake rejects requests with more than 32 headers,
+          # and the Olares gateway adds about 14, so forward only what QEMU reads.
+          proxy_pass_request_headers off;
+          proxy_set_header Host $host;
+          proxy_set_header Connection 'upgrade';
+          proxy_set_header Upgrade $http_upgrade;
+          proxy_set_header Sec-WebSocket-Key $http_sec_websocket_key;
+          proxy_set_header Sec-WebSocket-Version $http_sec_websocket_version;
+          proxy_set_header Sec-WebSocket-Protocol $http_sec_websocket_protocol;
+
+          proxy_buffering off;
+          proxy_read_timeout 3600s;
+          proxy_send_timeout 3600s;
+
+          proxy_pass http://127.0.0.1:5700/;
+        }
+
+    }
