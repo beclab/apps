@@ -1,0 +1,150 @@
+{{- $env := .Values.olaresEnv | default dict -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Release.Name }}-server
+  namespace: {{ .Release.Namespace }}
+type: Opaque
+stringData:
+  SERVER_PASS: {{ get $env "SERVER_PASS" | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: valheim
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: valheim
+spec:
+  replicas: {{ .Values.workloads.valheim.replicaCount }}
+  selector:
+    matchLabels:
+      io.kompose.service: valheim
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      annotations:
+        # SERVER_PASS reaches the pod via a Secret, so roll the pod when it changes.
+        checksum/server-secret: {{ get $env "SERVER_PASS" | toString | sha256sum }}
+      labels:
+        io.kompose.service: valheim
+        bytetrade.io/terminal: valheim
+        applications.app.bytetrade.io/macvlan-init: "true"
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: Exists
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 120
+      # The upstream entrypoint starts as root, prepares /config and
+      # /opt/valheim, then drops the game process to PUID/PGID.
+      containers:
+        - name: valheim
+          image: docker.io/lloesche/valheim-server:sha-0ab6cdcc16dd
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: TZ
+              value: {{ get $env "TZ" | default "Etc/UTC" | quote }}
+            - name: PUID
+              value: "1000"
+            - name: PGID
+              value: "1000"
+            - name: SERVER_NAME
+              value: {{ get $env "SERVER_NAME" | default "Olares Valheim" | quote }}
+            - name: WORLD_NAME
+              value: {{ get $env "WORLD_NAME" | default "Dedicated" | quote }}
+            - name: SERVER_PUBLIC
+              value: {{ get $env "SERVER_PUBLIC" | default "false" | toString | lower | quote }}
+            - name: SERVER_PORT
+              value: "2456"
+            - name: SERVER_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-server
+                  key: SERVER_PASS
+            - name: CROSSPLAY
+              value: {{ get $env "CROSSPLAY" | default "false" | toString | lower | quote }}
+            # Crossplay players join with a code that only appears in the server log;
+            # keep the latest one in /config/join-code.txt for the console.
+            - name: VALHEIM_LOG_FILTER_CONTAINS_JoinCode
+              value: "with join code"
+            - name: ON_VALHEIM_LOG_FILTER_CONTAINS_JoinCode
+              value: '{ read -r l; c=${l##*join code }; c=${c%% *}; echo "$c" > /config/join-code.txt; echo "$l"; }'
+            - name: BACKUPS
+              value: "true"
+            - name: BACKUPS_MAX_AGE
+              value: {{ get $env "BACKUPS_MAX_AGE" | default "3" | quote }}
+            - name: BACKUPS_CRON
+              value: {{ get $env "BACKUPS_CRON" | default "5 * * * *" | quote }}
+            - name: RESTART_CRON
+              {{- $restart := get $env "RESTART_CRON" | default "10 5 * * *" }}
+              value: {{ ternary "" $restart (eq $restart "disabled") | quote }}
+            - name: UPDATE_ON_STARTUP
+              value: "true"
+          ports:
+            - name: game
+              containerPort: 2456
+              protocol: UDP
+            - name: query
+              containerPort: 2457
+              protocol: UDP
+            - name: crossplay
+              containerPort: 2458
+              protocol: UDP
+          # First start downloads ~1 GB via SteamCMD before the server runs.
+          startupProbe:
+            exec:
+              command: ["pgrep", "-f", "valheim_server.x86_64"]
+            periodSeconds: 10
+            failureThreshold: 180
+          resources:
+            requests:
+              cpu: "2"
+              memory: 4Gi
+            limits:
+              cpu: "4"
+              memory: 8Gi
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: server
+              mountPath: /opt/valheim
+      volumes:
+        - name: config
+          hostPath:
+            type: DirectoryOrCreate
+            path: {{ .Values.userspace.appData }}
+        - name: server
+          hostPath:
+            type: DirectoryOrCreate
+            path: {{ .Values.userspace.appCache }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: valheim
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: valheim
+spec:
+  type: ClusterIP
+  selector:
+    io.kompose.service: valheim
+  ports:
+    - name: game
+      protocol: UDP
+      port: 2456
+      targetPort: 2456
+    - name: query
+      protocol: UDP
+      port: 2457
+      targetPort: 2457
+    - name: crossplay
+      protocol: UDP
+      port: 2458
+      targetPort: 2458
