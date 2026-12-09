@@ -26,31 +26,72 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
       initContainers:
-      - name: init-permissions
+      # Data written by the root-run 1.0.10 and earlier stays root-owned. Without
+      # root, each such file is replaced by a copy owned by the app user; a
+      # root-owned directory is replaced by a copy and the original, which
+      # cannot be emptied, is kept beside it as *.root-owned-backup. Plugins and
+      # third-party extensions are left alone because SillyTavern would load a
+      # backup folder there as another plugin or extension.
+      - name: migrate-ownership
         image: docker.io/beclab/aboveos-busybox:1.37.0
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
         command:
         - sh
         - -c
         - |
-          set -e
-          for d in /config /data /plugins /extensions; do
-            mkdir -p "$d" && chown 1000:1000 "$d"
-          done
+          set -u
+          uid=$(id -u)
+          list=/tmp/foreign
+          for root in /config /data; do
+            find "$root" -mindepth 1 -name '*.root-owned-backup*' -prune -o \
+              \( -type f -o -type d \) ! -user "$uid" -print 2>/dev/null
+          done > "$list"
+          while IFS= read -r p; do
+            [ -e "$p" ] || continue
+            [ "$(stat -c %u "$p")" = "$uid" ] && continue
+            tmp="$p.migrating.$$"
+            rm -rf "$tmp"
+            if ! cp -r "$p" "$tmp"; then
+              rm -rf "$tmp"
+              echo "migrate-ownership: cannot read $p, left as is" >&2
+              continue
+            fi
+            if [ -d "$p" ]; then
+              bak="$p.root-owned-backup"
+              [ -e "$bak" ] && bak="$bak.$(date +%s)"
+              if mv "$p" "$bak"; then
+                if mv "$tmp" "$p"; then
+                  echo "migrate-ownership: $p (original kept as $bak)"
+                  continue
+                fi
+                mv "$bak" "$p"
+              fi
+            elif mv -f "$tmp" "$p"; then
+              echo "migrate-ownership: $p"
+              continue
+            fi
+            rm -rf "$tmp"
+            echo "migrate-ownership: cannot replace $p, left as is" >&2
+          done < "$list"
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 200m
+            memory: 64Mi
         volumeMounts:
         - name: appconfig
           mountPath: /config
         - name: appdata
           mountPath: /data
-        - name: appplugins
-          mountPath: /plugins
-        - name: appextensions
-          mountPath: /extensions
       containers:
       - name: sillytavern
-        image: "docker.io/beclab/sillytavern-sillytavern:1.18.0"
+        image: "docker.io/beclab/sillytavern-sillytavern:1.19.1"
         imagePullPolicy: IfNotPresent
         env:
         - name: NODE_ENV
