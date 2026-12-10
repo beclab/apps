@@ -1,0 +1,94 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sim
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.workloads.sim.replicaCount }}
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: sim}
+  template:
+    metadata:
+      labels: {app: sim}
+      annotations:
+        sim.olares.com/chart-version: {{ .Chart.Version | quote }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+      initContainers:
+        - name: migrations
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          image: beclab/simstudioai-migrations:v{{ .Chart.AppVersion }}
+          workingDir: /app/packages/db
+          command: [bun, run, "db:migrate"]
+          env:
+            - name: DATABASE_URL
+              valueFrom: {secretKeyRef: {name: sim-connections, key: DATABASE_URL}}
+            - name: ENCRYPTION_KEY
+              valueFrom: {secretKeyRef: {name: sim-keys, key: ENCRYPTION_KEY}}
+          resources: {limits: {cpu: "1", memory: 1Gi}}
+      containers:
+        - name: sim
+          image: beclab/simstudioai-simstudio:v{{ .Chart.AppVersion }}
+          envFrom:
+            - configMapRef: {name: sim-config}
+            - secretRef: {name: sim-keys}
+            - secretRef: {name: sim-connections}
+            - secretRef: {name: sim-mail}
+          readinessProbe:
+            httpGet: {path: /api/health, port: 3000}
+            timeoutSeconds: 5
+          volumeMounts:
+            - {name: uploads, mountPath: /app/apps/sim/uploads}
+            - {name: cache, mountPath: /app/apps/sim/.next/cache}
+            - {name: route-cache, mountPath: /app/apps/sim/.next/server/route-cache}
+          resources:
+            requests: {cpu: 400m, memory: 640Mi}
+            limits: {cpu: "3", memory: 8Gi}
+        - name: realtime
+          image: beclab/simstudioai-realtime:v{{ .Chart.AppVersion }}
+          envFrom:
+            - configMapRef: {name: sim-config}
+          env:
+            # The relay calls the app's file APIs without a browser's Olares session.
+            - {name: NEXT_PUBLIC_APP_URL, value: "http://127.0.0.1:3000"}
+            - {name: ALLOWED_ORIGINS, value: "https://{{ .Values.domain.sim }}"}
+            - name: DATABASE_URL
+              valueFrom: {secretKeyRef: {name: sim-connections, key: DATABASE_URL}}
+            - name: REDIS_URL
+              valueFrom: {secretKeyRef: {name: sim-connections, key: REDIS_URL}}
+            - name: BETTER_AUTH_SECRET
+              valueFrom: {secretKeyRef: {name: sim-keys, key: BETTER_AUTH_SECRET}}
+            - name: INTERNAL_API_SECRET
+              valueFrom: {secretKeyRef: {name: sim-keys, key: INTERNAL_API_SECRET}}
+          readinessProbe:
+            httpGet: {path: /health, port: 3002}
+            timeoutSeconds: 5
+          resources: {requests: {cpu: 200m, memory: 320Mi}, limits: {cpu: "1", memory: 1Gi}}
+        - name: cron
+          image: beclab/simstudioai-cron:v{{ .Chart.AppVersion }}
+          env:
+            - {name: SIM_URL, value: "http://127.0.0.1:3000"}
+            - name: CRON_SECRET
+              valueFrom: {secretKeyRef: {name: sim-keys, key: CRON_SECRET}}
+          resources: {requests: {cpu: 25m, memory: 32Mi}, limits: {cpu: 150m, memory: 64Mi}}
+        - name: proxy
+          image: beclab/library-nginx:1.28.3-alpine
+          command: [nginx, -c, /etc/sim/nginx.conf, -g, "daemon off;"]
+          readinessProbe:
+            httpGet: {path: /api/health, port: 8080}
+          volumeMounts: [{name: proxy, mountPath: /etc/sim, readOnly: true}]
+          resources: {requests: {cpu: 25m, memory: 32Mi}, limits: {cpu: 150m, memory: 64Mi}}
+      volumes:
+        - name: uploads
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/uploads"
+            type: DirectoryOrCreate
+        - {name: cache, emptyDir: {}}
+        - {name: route-cache, emptyDir: {}}
+        - {name: proxy, configMap: {name: sim-proxy}}
