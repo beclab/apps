@@ -27,32 +27,6 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
       initContainers:
-      - name: init-permissions
-        image: docker.io/beclab/aboveos-busybox:1.37.0
-        imagePullPolicy: IfNotPresent
-        command:
-        - sh
-        - -c
-        - |
-          set -e
-          for d in /app/data /app-config /app/uploads /app/logs /app/skill /app/client/public/images; do
-            mkdir -p "$d" && chown 1000:1000 "$d"
-          done
-        securityContext:
-          runAsUser: 0
-        volumeMounts:
-        - name: librechat-data
-          mountPath: /app/data
-        - name: api-keys-config
-          mountPath: /app-config
-        - name: librechat-uploads
-          mountPath: /app/uploads
-        - name: librechat-logs
-          mountPath: /app/logs
-        - name: librechat-skill
-          mountPath: /app/skill
-        - name: librechat-images
-          mountPath: /app/client/public/images
       - name: wait-for-mongodb
         image: "docker.io/beclab/wait-for:0.1.0"
         args:
@@ -258,6 +232,43 @@ spec:
           if [ "$PROXY" = "PROXY" ]; then
             unset PROXY
           fi
+          # A retained database needs the same encryption pair after its Secret is recreated.
+          creds=$(node <<'JS'
+          const fs = require('node:fs');
+          const { randomUUID } = require('node:crypto');
+          const file = '/app-config/creds.env';
+          function validate(key, iv) {
+            if (!key || key.length !== 64 || /[^a-f0-9]/i.test(key) ||
+                !iv || iv.length !== 32 || /[^a-f0-9]/i.test(iv)) {
+              throw new Error('Incomplete or invalid credential encryption pair. Restore the original CREDS_KEY and CREDS_IV before starting.');
+            }
+            return key + ':' + iv;
+          }
+          let pair;
+          try {
+            const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+            function field(name) {
+              const matches = lines.filter(line => line.startsWith(name + '='));
+              return matches.length === 1 ? matches[0].slice(name.length + 1) : '';
+            }
+            pair = validate(field('CREDS_KEY'), field('CREDS_IV'));
+          } catch (err) {
+            if (err.code !== 'ENOENT') throw err;
+            const { CREDS_KEY: key, CREDS_IV: iv } = process.env;
+            pair = validate(key, iv);
+            const tmp = file + '.' + randomUUID();
+            try {
+              fs.writeFileSync(tmp, 'CREDS_KEY=' + key + '\nCREDS_IV=' + iv + '\n', { flag: 'wx', mode: 0o600 });
+              fs.linkSync(tmp, file);
+            } finally {
+              fs.rmSync(tmp, { force: true });
+            }
+          }
+          process.stdout.write(pair);
+          JS
+          ) || exit 1
+          export CREDS_KEY="${creds%:*}" CREDS_IV="${creds#*:}"
+          unset creds
           # Start the application
           exec node /app/api/server/index.js
         volumeMounts:
