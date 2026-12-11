@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -297,17 +298,17 @@ class Studio:
         return {**asset, "poster": poster}
 
     @staticmethod
-    def asset_poster(asset):
+    def asset_poster(asset, at=None):
         # Serve a legacy preview while it remains available. Cleanup keeps
         # it when the original cannot be used to rebuild it.
-        if asset["poster"]:
+        if at is None and asset["poster"]:
             try:
                 with open(asset["poster"], "rb") as f:
                     return f.read()
             except OSError:
                 pass
         try:
-            return media.poster(asset["path"], asset["kind"], asset["duration"])
+            return media.poster(asset["path"], asset["kind"], asset["duration"], at=at)
         except Exception as e:
             log.warning("studio: poster for %s failed: %s", asset["id"], e)
             return None
@@ -1629,7 +1630,16 @@ class Studio:
     async def h_poster(self, request):
         a = self.asset_for(request, request.match_info["id"])
         if a and not a["deleted"] and a["kind"] in ("image", "video"):
-            body = await self.run(self.asset_poster, a)
+            raw = request.query.get("t")
+            at = None
+            if raw is not None:
+                try:
+                    at = float(raw)
+                except ValueError:
+                    at = math.nan
+                if a["kind"] != "video" or not math.isfinite(at) or not 0 <= at <= (a["duration"] or 0):
+                    return self.err(400, "bad_timestamp", "Invalid video frame time")
+            body = await self.run(self.asset_poster, a, at)
             if body:
                 return web.Response(body=body, content_type="image/webp",
                                     headers={"Cache-Control": "private, max-age=31536000, immutable",
