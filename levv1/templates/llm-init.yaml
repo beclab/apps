@@ -26,30 +26,43 @@ spec:
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
-      affinity:
-        podAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            - topologyKey: kubernetes.io/hostname
-              labelSelector:
-                matchExpressions:
-                  - key: app.kubernetes.io/instance
-                    operator: In
-                    values:
-                      - '{{ .Release.Name }}'
-              namespaces:
-                - '{{ .Release.Namespace }}'
       initContainers:
-        - name: init-permissions
+        - name: migrate-run-state
           image: docker.io/beclab/aboveos-busybox:1.37.0
           command:
             - sh
-            - -c
-            - mkdir -p /run/llm-init && chown 1000:1000 /run/llm-init
-          securityContext:
-            runAsUser: 0
+            - -ec
+            - |
+              if [ -f /run/llm-init/model-spec.json ]; then
+                exit 0
+              fi
+              if [ ! -x /legacy-run-state ] || ! ls -A /legacy-run-state >/dev/null; then
+                echo "Cannot read or traverse legacy run-state directory" >&2
+                exit 1
+              fi
+              if [ -f /legacy-run-state/model-spec.json ]; then
+                # Publish the config last so an interrupted copy can be retried.
+                stage=/run/llm-init/.legacy-migration
+                mkdir -p "$stage"
+                cp -R /legacy-run-state/. "$stage/"
+                mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
+                cp -R "$stage/." /run/llm-init/
+                rm -rf "$stage"
+                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
+              fi
           volumeMounts:
+            - name: legacy-run-state
+              mountPath: /legacy-run-state
+              readOnly: true
             - name: run-state
               mountPath: /run/llm-init
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
       containers:
         - name: llm-init
           image: '{{ include "levv1.llmInitImage" . }}'
@@ -123,6 +136,10 @@ spec:
             - name: run-state
               mountPath: /run/llm-init
       volumes:
+        - name: legacy-run-state
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
+            type: DirectoryOrCreate
         - name: hf-cache
           hostPath:
             path: '{{ .Values.userspace.appCommon }}/huggingface'
