@@ -1,4 +1,4 @@
-﻿{{- $ghostDomainENV := split  ","  .Values.domain.ghost -}}
+{{- $ghostDomainENV := split  ","  .Values.domain.ghost -}}
 {{- $ghostDomain := index $ghostDomainENV "_0" -}}
 
 ---
@@ -22,21 +22,35 @@ spec:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: ghost
     spec:
-      initContainers:
-        - name: init-chmod-data
-          image: "docker.io/beclab/aboveos-busybox:1.37.0"
-          imagePullPolicy: IfNotPresent
-          command: ["sh", "-c", "chown -R 1000:1000 /app-data-root"]
-          volumeMounts:
-            - name: app-data-root
-              mountPath: /app-data-root
-          securityContext:
-            runAsUser: 0
       containers:
         - name: ghost
           image: "docker.io/beclab/aboveos-ghost:6.0.5-alpine"
           imagePullPolicy: IfNotPresent
           env:
+{{- $mail := .Values.olaresEnv | default dict }}
+            - name: security__staffDeviceVerification
+              value: {{ $mail.STAFF_DEVICE_VERIFICATION | default "false" | quote }}
+{{- if eq (toString $mail.MAIL_ENABLED) "true" }}
+            - name: mail__transport
+              value: "SMTP"
+            - name: mail__from
+              value: {{ $mail.MAIL_FROM_ADDRESS | quote }}
+            - name: mail__options__host
+              value: {{ $mail.MAIL_SERVER | quote }}
+            - name: mail__options__port
+              value: {{ $mail.MAIL_PORT | quote }}
+            - name: mail__options__secure
+              value: {{ eq (toString $mail.MAIL_USE_SSL) "true" | quote }}
+            - name: mail__options__requireTLS
+              value: {{ eq (toString $mail.MAIL_USE_TLS) "true" | quote }}
+            - name: mail__options__auth__user
+              value: {{ $mail.MAIL_USERNAME | quote }}
+            - name: mail__options__auth__pass
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: smtp-password
+{{- end }}
             - name: PGID
               value: "1000"
             - name: PUID
@@ -75,18 +89,6 @@ spec:
               mountPath: /userdata
       restartPolicy: Always
       volumes:
-        - name: app-data-root
-          hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: '{{ .Values.userspace.appData }}'
-              {{- else }}
-            path: '{{ .Values.userspace.appData }}/ghost'
-              {{- end }}
-            {{- else }}
-            path: '{{ .Values.userspace.appData }}/ghost'
-            {{- end }}
-            type: DirectoryOrCreate
         - name: ghost
           hostPath:
             {{- if .Values.sysVersion }}
