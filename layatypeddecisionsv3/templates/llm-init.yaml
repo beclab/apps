@@ -27,30 +27,73 @@ spec:
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
-      affinity:
-        podAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            - topologyKey: kubernetes.io/hostname
-              labelSelector:
-                matchExpressions:
-                  - key: app.kubernetes.io/instance
-                    operator: In
-                    values:
-                      - '{{ .Release.Name }}'
-              namespaces:
-                - '{{ .Release.Namespace }}'
       initContainers:
-        - name: init-permissions
+        - name: migrate-run-state
           image: docker.io/beclab/aboveos-busybox:1.37.0
           command:
             - sh
-            - -c
-            - mkdir -p /run/llm-init && chown 1000:1000 /run/llm-init
-          securityContext:
-            runAsUser: 0
+            - -ec
+            - |
+              if [ -f /run/llm-init/model-spec.json ]; then
+                exit 0
+              fi
+              if [ ! -x /legacy-run-state ] || ! ls -A /legacy-run-state >/dev/null; then
+                echo "Cannot read or traverse legacy run-state directory" >&2
+                exit 1
+              fi
+              if [ -e /legacy-run-state/model-spec.json ] && [ ! -r /legacy-run-state/model-spec.json ]; then
+                echo "Cannot read legacy model-spec.json" >&2
+                exit 1
+              fi
+              common=/run/llm-init
+              stage="$common/.legacy-migration"
+
+              # Roll back an interrupted publication before taking a fresh snapshot.
+              if [ -f "$stage/publishing" ]; then
+                for entry in "$stage/payload/"* "$stage/payload/".[!.]* "$stage/payload/"..?*; do
+                  [ -e "$entry" ] || [ -L "$entry" ] || continue
+                  name=${entry##*/}
+                  rm -rf "$common/$name"
+                  if [ -e "$stage/original/$name" ] || [ -L "$stage/original/$name" ]; then
+                    cp -R "$stage/original/$name" "$common/$name"
+                  fi
+                done
+                rm -f "$stage/publishing"
+              fi
+              rm -rf "$stage"
+              if [ -f /legacy-run-state/model-spec.json ]; then
+                if [ -e /legacy-run-state/.legacy-migration ] || [ -L /legacy-run-state/.legacy-migration ]; then
+                  echo "Reserved migration path exists in legacy run-state" >&2
+                  exit 1
+                fi
+                mkdir -p "$stage/payload" "$stage/original"
+                cp -R /legacy-run-state/. "$stage/payload/"
+                mv "$stage/payload/model-spec.json" "$stage/model-spec.json"
+                for entry in "$stage/payload/"* "$stage/payload/".[!.]* "$stage/payload/"..?*; do
+                  [ -e "$entry" ] || [ -L "$entry" ] || continue
+                  name=${entry##*/}
+                  if [ -e "$common/$name" ] || [ -L "$common/$name" ]; then
+                    cp -R "$common/$name" "$stage/original/$name"
+                  fi
+                done
+                touch "$stage/publishing"
+                cp -R "$stage/payload/." "$common/"
+                mv "$stage/model-spec.json" "$common/model-spec.json"
+                rm -rf "$stage"
+              fi
           volumeMounts:
+            - name: legacy-run-state
+              mountPath: /legacy-run-state
+              readOnly: true
             - name: run-state
               mountPath: /run/llm-init
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
       containers:
         - name: llm-init
           image: '{{ include "layatypeddecisionsv3.llmInitImage" . }}'
@@ -124,6 +167,10 @@ spec:
             - name: run-state
               mountPath: /run/llm-init
       volumes:
+        - name: legacy-run-state
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
+            type: DirectoryOrCreate
         - name: hf-cache
           hostPath:
             path: '{{ .Values.userspace.appCommon }}/huggingface'
