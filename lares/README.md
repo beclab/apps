@@ -2,8 +2,7 @@
 
 Chat on Olares, wired to Router.
 
-Current app version: **0.26.56** — `version` and `appVersion` in `Chart.yaml`, the
-manifest version, and the image tag in `values.yaml` move together.
+App version **v0.27.0** uses the `docker.io/beclab/lares:0.27.0` image.
 
 ## Chart ownership (test / public index)
 
