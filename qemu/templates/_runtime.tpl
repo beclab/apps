@@ -382,7 +382,17 @@ def configure_and_start():
         if field in entry:
             entry[field] = cdn + '/linux/' + entry[field].rsplit('/', 1)[-1]
     publish(title=entry['title'], cpu=cpu, memory=memory, disk=disk, architecture=arch)
-    fd = os.open('/dev/kvm', os.O_RDWR)
+    try:
+        fd = os.open('/dev/kvm', os.O_RDWR)
+    except OSError as error:
+        try:
+            device = os.stat('/dev/kvm')
+            details = f'mode={device.st_mode & 0o7777:04o} uid={device.st_uid} gid={device.st_gid}'
+        except OSError as stat_error:
+            details = f'stat failed: {stat_error}'
+        print(f'Cannot open /dev/kvm: {error}; device: {details}; process: '
+              f'euid={os.geteuid()} egid={os.getegid()} groups={os.getgroups()}', file=sys.stderr, flush=True)
+        raise
     try:
         if fcntl.ioctl(fd, 0xAE00, 0) != 12:
             raise RuntimeError('Unsupported KVM API.')
