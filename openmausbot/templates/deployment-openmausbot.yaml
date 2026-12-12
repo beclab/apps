@@ -1,0 +1,102 @@
+{{- $env := .Values.olaresEnv | default dict -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openmausbot
+spec:
+  replicas: {{ .Values.workloads.openmausbot.replicaCount }}
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: openmausbot}
+  template:
+    metadata:
+      annotations:
+        checksum/edge-config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/execution-policy: {{ include (print $.Template.BasePath "/policy.yaml") . | sha256sum }}
+        checksum/model-secret: {{ include (print $.Template.BasePath "/secret-model.yaml") . | sha256sum }}
+      labels: {app: openmausbot}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {fsGroup: 1000}
+      containers:
+        - name: openmausbot
+          image: beclab/milind-soni-openmausbot-cloud-home:v0.1.200
+          command: ["node"]
+          args: ["/opt/policy/start.mjs"]
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
+          env:
+            - {name: OMB_TEST_SEALED_PATH, value: "1"}
+            - {name: APP_HOST, value: {{ .Values.domain.openmausbot | quote }} }
+            - {name: MODEL_ENTRANCE, value: {{ $env.MODEL_ENTRANCE | default "" | quote }} }
+            - name: OPENAI_COMPAT_API_KEY
+              valueFrom:
+                secretKeyRef: {name: openmausbot-model, key: token}
+            - {name: LD_PRELOAD, value: /opt/policy/no-exec.so}
+            - {name: OMB_SERVER_IMAGE, value: "1"}
+            - {name: OMB_BOT_BOX, value: "0"}
+            - {name: OMB_PUBLIC_URL, value: "https://{{ .Values.domain.openmausbot }}"}
+            - {name: OMB_SERVER_NAME, value: Olares}
+            - {name: OMB_CLI_PREFIX, value: "node /app/dist-server/openmausbot.js"}
+            - {name: OMB_TUNNEL_SOCKET, value: /run/openmausbot/http.sock}
+            - {name: OMB_WEBHOOK_SOCKET, value: /run/openmausbot/hooks.sock}
+          readinessProbe:
+            exec:
+              command: ["curl","-fsS","http://127.0.0.1:8799/api/health"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 500m, memory: 512Mi}
+            limits: {cpu: "4", memory: 4Gi}
+          volumeMounts:
+            - {name: home, mountPath: /data}
+            - {name: workspace, mountPath: /data/.openmausbot}
+            - {name: edge, mountPath: /run/openmausbot}
+            - {name: policy, mountPath: /opt/policy, readOnly: true}
+            - {name: policy, mountPath: /data/.openmausbot/config.json, subPath: config.json, readOnly: true}
+            - {name: shm, mountPath: /dev/shm}
+        - name: edge
+          image: beclab/milind-soni-openmausbot-cloud-home:v0.1.200
+          command: ["/usr/local/bin/caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
+          env:
+            - {name: XDG_CONFIG_HOME, value: /tmp}
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+              httpHeaders:
+                - {name: Host, value: "{{ .Values.domain.openmausbot }}"}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 200m, memory: 256Mi}
+          volumeMounts:
+            - {name: edge, mountPath: /run/openmausbot}
+            - {name: proxy-config, mountPath: /etc/caddy, readOnly: true}
+      volumes:
+        - {name: policy, configMap: {name: openmausbot-policy}}
+        - name: home
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/api-home"
+            type: DirectoryOrCreate
+        # Declare the nested workspace separately so Olares prepares it for UID 1000
+        # before Kubernetes mounts the read-only config.json inside it.
+        - name: workspace
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/api-home/.openmausbot"
+            type: DirectoryOrCreate
+        - {name: edge, emptyDir: {}}
+        - {name: shm, emptyDir: {medium: Memory, sizeLimit: 512Mi}}
+        - name: proxy-config
+          configMap: {name: openmausbot-edge}
