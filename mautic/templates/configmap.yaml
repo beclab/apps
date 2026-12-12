@@ -1,0 +1,410 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mautic-bootstrap
+  namespace: {{ .Release.Namespace }}
+data:
+  # Apache runs as uid 1000, which cannot bind port 80.
+  ports.conf: |
+    Listen 8080
+    Listen 8081
+  000-default.conf: |
+    <VirtualHost *:8080>
+      # MCP is served exclusively by the internal virtual host.
+      RedirectMatch 404 "^/mcp/?$"
+      ErrorDocument 404 default
+      ServerAdmin webmaster@localhost
+      DocumentRoot ${APACHE_DOCUMENT_ROOT}
+      ErrorLog ${APACHE_LOG_DIR}/error.log
+      CustomLog ${APACHE_LOG_DIR}/access.log "%m %U %>s"
+    </VirtualHost>
+    <VirtualHost *:8081>
+      CustomLog ${APACHE_LOG_DIR}/access.log "%m MCP %>s"
+      AliasMatch "^/mcp$" "/opt/mautic-mcp/mcp.php"
+      LimitRequestBody 16384
+      DocumentRoot /opt/mautic-mcp
+      <Directory /opt/mautic-mcp>
+        Options -Indexes
+        AllowOverride None
+        Require all granted
+      </Directory>
+    </VirtualHost>
+  # Mautic's TrustMiddleware ignores MAUTIC_CONFIG_PARAMETERS and only reads this file and local.php.
+  # The Olares entrance sidecar forwards from the pod's own address.
+  proxy-only.php: |
+    <?php
+    $parameters = [
+        'trusted_proxies' => array_values(array_filter([getenv('POD_IP'), '127.0.0.1'])),
+    ];
+  parameters_local.php: |
+    <?php
+    $parameters = [
+        'trusted_proxies' => array_values(array_filter([getenv('POD_IP'), '127.0.0.1'])),
+    ];
+    if (is_file('/bootstrap/smtp.php')) {
+        $parameters += require '/bootstrap/smtp.php';
+    }
+  smtp.php: |
+    <?php
+    // Resolve per request so a saved transport wins without a Pod restart.
+    return (static function (): array {
+        $read = static fn ($key) => (string) file_get_contents('/run/mautic-smtp/'.$key);
+        $enabled = static fn ($key) => filter_var($read($key), FILTER_VALIDATE_BOOLEAN);
+        if (!$enabled('ENABLED')) return [];
+
+        $parameters = [];
+        if (is_file('/var/www/html/config/local.php')) {
+            require '/var/www/html/config/local.php';
+        }
+        foreach (['mailer_dsn', 'mailer_transport', 'mailer_host'] as $key) {
+            if (!empty($parameters[$key])) return [];
+        }
+
+        $host = trim($read('SERVER'));
+        $port = filter_var($read('PORT'), FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 65535]]);
+        $user = $read('USERNAME');
+        $password = $read('PASSWORD');
+        $from = trim($read('FROM_ADDRESS'));
+        if (!filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME) || !$port
+            || !filter_var($from, FILTER_VALIDATE_EMAIL) || ('' === $user) !== ('' === $password)) {
+            return [];
+        }
+        $auth = '' === $user ? '' : rawurlencode($user).':'.rawurlencode($password).'@';
+        $ssl = $enabled('USE_SSL');
+        $scheme = $ssl ? 'smtps' : 'smtp';
+        $tls = !$ssl && $enabled('USE_TLS') ? '?require_tls=true' : '';
+        $defaults = ['mailer_dsn' => "$scheme://$auth$host:$port$tls"];
+        if (empty($parameters['mailer_from_email'])) $defaults['mailer_from_email'] = $from;
+        return $defaults;
+    })();
+  credentials.php: |
+    <?php
+    // Publish both passwords together, before mysqld can initialize the data directory.
+    umask(0077);
+    function abortSetup($message) {
+        fwrite(STDERR, $message.PHP_EOL);
+        exit(1);
+    }
+    function passwordFrom($path) {
+        $value = file_get_contents($path);
+        if ($value === false || !preg_match('/^[a-zA-Z0-9]{32}$/D', $value)) {
+            abortSetup("Missing or invalid database credential. Restore the original pair.");
+        }
+        return $value;
+    }
+    $dir = '/data/credentials';
+    foreach (['/data/mysql', $dir] as $path) {
+        if (!is_dir($path) && !mkdir($path, 0700) && !is_dir($path)) {
+            abortSetup("Cannot create database directories.");
+        }
+    }
+    if (!chmod($dir, 0700)) abortSetup("Cannot protect database credentials.");
+    $current = "$dir/current";
+    if (is_dir($current)) {
+        passwordFrom("$current/root");
+        passwordFrom("$current/user");
+        exit(0);
+    }
+    $files = scandir('/data/mysql');
+    if ($files === false) abortSetup("Cannot inspect the MySQL data directory.");
+    if (file_exists('/legacy/MYSQL_PASSWORD') || file_exists('/legacy/MYSQL_ROOT_PASSWORD')) {
+        $root = passwordFrom('/legacy/MYSQL_ROOT_PASSWORD');
+        $user = passwordFrom('/legacy/MYSQL_PASSWORD');
+    } elseif (count($files) > 2 || file_exists('/data/config/local.php')) {
+        abortSetup("Existing data without credentials. Restore credentials/current or the original mautic-db Secret.");
+    } else {
+        $root = bin2hex(random_bytes(16));
+        $user = bin2hex(random_bytes(16));
+    }
+    $stage = "$dir/.pending";
+    if (!is_dir($stage) && !mkdir($stage, 0700)) abortSetup("Cannot stage credentials.");
+    if (file_put_contents("$stage/root", $root) !== strlen($root)
+        || file_put_contents("$stage/user", $user) !== strlen($user)
+        || !rename($stage, $current)) {
+        abortSetup("Could not persist database credentials.");
+    }
+  with-db.sh: |
+    set -eu
+    MAUTIC_DB_PASSWORD=$(cat /run/mautic-db/password)
+    export MAUTIC_DB_PASSWORD
+    : "${MAUTIC_DB_PASSWORD:?Missing Mautic database password}"
+    exec "$@"
+  check-db.php: |
+    <?php
+    $dsn = 'mysql:host='.getenv('MAUTIC_DB_HOST').';port='.getenv('MAUTIC_DB_PORT').';dbname='.getenv('MAUTIC_DB_DATABASE');
+    for ($attempt = 0; ; ++$attempt) {
+        try {
+            $db = new PDO($dsn, getenv('MAUTIC_DB_USER'), getenv('MAUTIC_DB_PASSWORD'), [PDO::ATTR_TIMEOUT => 5]);
+            break;
+        } catch (PDOException $e) {
+            $code = $e->errorInfo[1] ?? 0;
+            if (in_array($code, [1044, 1045], true)) {
+                fwrite(STDERR, "MySQL authentication failed. Check the original database credentials.".PHP_EOL);
+                exit(1);
+            }
+            if ($attempt >= 59) {
+                fwrite(STDERR, "MySQL did not become available (error $code).".PHP_EOL);
+                exit(1);
+            }
+            sleep(3);
+        }
+    }
+    $tables = $db->query('SHOW TABLES')->fetchAll(PDO::FETCH_COLUMN);
+    if (is_file('config/local.php')) {
+        require 'config/local.php';
+        $users = ($parameters['db_table_prefix'] ?? '').'users';
+        if (!empty($parameters['db_driver']) && !empty($parameters['site_url']) && in_array($users, $tables, true)) {
+            echo 'migrate';
+            exit(0);
+        }
+    } elseif (!$tables && !file_exists('config/local.php')) {
+        echo 'install';
+        exit(0);
+    }
+    fwrite(STDERR, "Database and config/local.php disagree. Restore the matching configuration and database.".PHP_EOL);
+    exit(1);
+  install.sh: |
+    set -e
+    cd /var/www/html
+    mode=$(php /bootstrap/check-db.php)
+    if [ "$mode" = migrate ]; then
+      php bin/console doctrine:migrations:migrate -n --allow-no-migration
+    elif [ "$mode" = install ]; then
+      php bin/console mautic:install --force \
+        --db_host="$MAUTIC_DB_HOST" --db_port="$MAUTIC_DB_PORT" --db_name="$MAUTIC_DB_DATABASE" \
+        --db_user="$MAUTIC_DB_USER" --db_password="$MAUTIC_DB_PASSWORD" \
+        --admin_username=admin --admin_email="$MAUTIC_ADMIN_EMAIL" --admin_password="$MAUTIC_ADMIN_PASSWORD" \
+        "$MAUTIC_SITE_URL"
+    else
+      exit 1
+    fi
+    # Avoid concurrent first-use mkdir calls by scheduled commands.
+    mkdir -p var/cache/run
+  # Replaces upstream's cron container, which needs root to install a crontab.
+  cron.sh: |
+    cd /var/www/html
+    trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM INT
+    run() { php bin/console "$@" & }
+    while true; do
+      sleep $(( 61 - $(date +%s) % 60 )) &
+      wait $!
+      m=$(( 10#$(date +%M) ))
+      case $(( m % 15 )) in
+        0) run mautic:segments:update ;;
+        5) run mautic:campaigns:update ;;
+        7) run mautic:reports:scheduler ;;
+        10) run mautic:campaigns:trigger ;;
+        12) run mautic:broadcasts:send ;;
+      esac
+      if (( m % 5 == 3 )); then run mautic:import; fi
+    done
+  worker.sh: |
+    cd /var/www/html
+    trap 'kill $(jobs -p) 2>/dev/null; exit 0' TERM INT
+    while true; do
+      php bin/console messenger:consume email hit --time-limit=3600 --memory-limit=256M &
+      wait $! || exit $?
+      sleep 5 &
+      wait $!
+    done
+  mcp.php: |
+    <?php
+    declare(strict_types=1);
+    // Stateless MCP over HTTP. Keep private files one level above DocumentRoot.
+    ini_set('display_errors','0');
+    umask(0077);
+    header('Cache-Control: no-store');
+    function stop(int $status):never {http_response_code($status);exit;}
+    if(isset($_SERVER['HTTP_ORIGIN'])) stop(403);
+
+
+    if($_SERVER['REQUEST_METHOD']!=='POST') stop(405);
+    if(explode(';',$_SERVER['CONTENT_TYPE']??'')[0]!=='application/json')stop(415);
+    // The Olares internal entrance accepts only the exact MCP endpoint.
+    if(($_SERVER['QUERY_STRING']??'')!==''||($_SERVER['REQUEST_URI']??'')!=='/mcp')stop(403);
+    if(!empty($_SERVER['HTTP_X_BFL_USER'])&&$_SERVER['HTTP_X_BFL_USER']!==getenv('MCP_OWNER'))stop(403);
+    $input=file_get_contents('php://input',false,null,0,16385);
+    if(strlen($input)>16384)stop(413);
+    $r=json_decode($input,true);
+    if(($r['jsonrpc']??'')!=='2.0'||!is_string($r['method']??null))stop(400);
+    if(!isset($r['id']))stop(202);
+    function reply($result,$code=0):never{
+     global $r;
+     header('Content-Type: application/json');
+     echo json_encode(['jsonrpc'=>'2.0','id'=>$r['id']]+($code?['error'=>['code'=>$code,'message'=>$result]]:['result'=>$result]));
+     exit;
+    }
+    $fields=['subject'=>['type'=>'string','description'=>'Single line, contact tokens allowed.','maxLength'=>120,'minLength'=>1],'body'=>['type'=>'string','description'=>'Plain text with newlines. Use {contactfield=firstname|friend}, lastname, email, company, city, country or position. No HTML.','maxLength'=>1500,'minLength'=>1]];
+    $tools=[
+     'list_contacts'=>['Latest 50 contact names and IDs',[]],
+     'list_segments'=>['Latest 50 segment names and IDs',[]],
+     'email_stats'=>['Delivery and read counters for the latest 50 emails',[]],
+     'validate_draft'=>['Check subject and body without saving. Use this instead of creating test emails.',$fields],
+     'create_draft'=>['Save ONE final unpublished email only. No probes, tests or retries with different text. Use edit_draft on the returned ID for revisions. Never send.',$fields],
+     'edit_draft'=>['Edit only a draft created by MCP on this installation. Never send.',['id'=>['type'=>'integer','minimum'=>1]]+$fields]
+    ];
+    switch($r['method']){
+     case 'initialize':
+      $v=$r['params']['protocolVersion']??'';
+      reply(['protocolVersion'=>in_array($v,['2025-03-26','2025-06-18','2025-11-25'],true)?$v:'2025-11-25','capabilities'=>['tools'=>(object)[]],'serverInfo'=>['name'=>'mautic-mcp','version'=>'0.2.0']]);
+     case 'ping':reply((object)[]);
+     case 'tools/list':
+      $list=[];
+      foreach($tools as $name=>[$description,$props])$list[]=compact('name','description')+['inputSchema'=>['type'=>'object','properties'=>(object)$props,'required'=>array_keys($props),'additionalProperties'=>false],'annotations'=>['readOnlyHint'=>!$props||$name==='validate_draft']];
+      reply(['tools'=>$list]);
+     case 'tools/call':break;
+     default:reply('Method not found',-32601);
+    }
+    $name=$r['params']['name']??'';
+    $a=$r['params']['arguments']??[];
+    if(!is_string($name)||!isset($tools[$name])||!is_array($a))reply('Unknown tool or invalid arguments',-32602);
+    $props=$tools[$name][1];
+    if(array_diff_key($a,$props)||array_diff_key($props,$a))reply('Invalid fields',-32602);
+
+    function invalid(string $message):never{
+     reply(['isError'=>true,'content'=>[['type'=>'text','text'=>$message.' No draft saved. Check with validate_draft, never create test drafts.']]]);
+    }
+    foreach($a as $k=>$v){
+     if($k==='id'){
+      if(!is_int($v)||$v<1)invalid('Expected a positive draft ID.');
+      continue;
+     }
+     if(!is_string($v))invalid("$k must be text.");
+     $v=str_replace(["\r\n","\r"],"\n",$v);
+     if(preg_match($k==='subject'?'/[\p{Cc}\p{Zl}\p{Zp}]/u':'/(?![\n\t])\p{Cc}/u',$v))invalid("Invalid control character in $k. Only body accepts line breaks.");
+     $v=trim($v);
+     $max=$props[$k]['maxLength'];
+     if(!preg_match('/\S/u',$v)||mb_strlen($v,'UTF-8')>$max)invalid("$k requires 1-$max characters.");
+     if(strpbrk($v,'<>')!==false)invalid("$k must be plain text without HTML or angle brackets.");
+     $v=preg_replace('/\x7b\x7b\s*(contactfield=[^{}\n]+?)\s*\x7d\x7d/u','{$1}',$v);
+     $rest=preg_replace('/\{contactfield=(?:firstname|lastname|email|company|city|country|position)(?:\|[^{}|\n\t&<>"\x27]{1,64})?\}/u','',$v);
+     if(strpbrk($rest,'{}')!==false)invalid("Unsupported token in $k. Use {contactfield=firstname|friend} or plain text.");
+     $a[$k]=$v;
+    }
+    if($name==='validate_draft')reply(['content'=>[['type'=>'text','text'=>'Valid. Nothing saved.']]]);
+    function draftsOnly($email): void
+    {
+        if (!$email || $email->getIsPublished() || $email->getEmailType() !== 'template'
+            || $email->getSentCount() || $email->getCheckedOut()) {
+            throw new DomainException('Only an unlocked, unsent MCP draft can be edited.');
+        }
+    }
+
+    function saveRegistry(array $index): void
+    {
+        $data = json_encode($index, JSON_THROW_ON_ERROR);
+        $temp = tempnam('.', 'saving-');
+        if (!$temp || file_put_contents($temp, $data) !== strlen($data) || !rename($temp, 'drafts.json')) {
+            throw new RuntimeException('Registry unavailable');
+        }
+    }
+
+    function writeDraft($em, string $name, array $args): array
+    {
+        // Only one writer per personal installation. Register IDs before committing.
+        $lock = fopen('draft.lock', 'c');
+        if (!$lock || !flock($lock, LOCK_EX)) {
+            throw new RuntimeException('Lock failed');
+        }
+        $index = is_file('drafts.json')
+            ? json_decode(file_get_contents('drafts.json'), true, flags: JSON_THROW_ON_ERROR)
+            : ['owned' => [], 'recent' => []];
+        $db = $em->getConnection();
+        $db->beginTransaction();
+        try {
+            $class = Mautic\EmailBundle\Entity\Email::class;
+            $hash = hash('sha256', json_encode([$args['subject'], $args['body']], JSON_THROW_ON_ERROR));
+            $action = 'Edited';
+            if ($name === 'create_draft') {
+                foreach ($index['recent'] as $key => $row) {
+                    $age = time() - $row['time'];
+                    if ($age >= 600) {
+                        unset($index['recent'][$key]);
+                        continue;
+                    }
+                    if ($key !== $hash && $age >= 90) {
+                        continue;
+                    }
+                    $prior = $em->find($class, $row['id']);
+                    if (!$prior || $prior->getName() !== $row['ref']) {
+                        unset($index['recent'][$key]);
+                        continue;
+                    }
+                    draftsOnly($prior);
+                    $db->commit();
+                    return ['id'=>$prior->getId(), 'subject'=>$prior->getSubject(), 'isPublished'=>false,
+                        'result'=>$key === $hash ? 'Already created. No new draft.'
+                            : 'Another draft was created within 90 seconds. New text NOT saved. Wait or edit this ID only for the same task.'];
+                }
+                $email = new Mautic\EmailBundle\Entity\Email();
+                $email->setName('MCP '.bin2hex(random_bytes(10)));
+                $email->setEmailType('template');
+                $email->setIsPublished(false);
+                $email->setDateAdded(new DateTime());
+                $action = 'Created. Use edit_draft for revisions.';
+            } else {
+                $id = $args['id'];
+                if (!isset($index['owned'][$id])) {
+                    throw new DomainException('Draft outside MCP scope.');
+                }
+                $email = $em->find($class, $id, Doctrine\DBAL\LockMode::PESSIMISTIC_WRITE);
+                draftsOnly($email);
+                if ($email->getName() !== $index['owned'][$id]) {
+                    throw new DomainException('Draft renamed outside MCP.');
+                }
+                $email->setDateModified(new DateTime());
+            }
+            $email->setSubject($args['subject']);
+            $email->setPlainText($args['body']);
+            $html = nl2br(htmlspecialchars($args['body'], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'), false);
+            $email->setCustomHtml('<html><body><p>'.$html.'</p></body></html>');
+            $em->persist($email);
+            $em->flush();
+            $id = $email->getId();
+            if ($name === 'create_draft') {
+                $index['owned'][$id] = $email->getName();
+                $index['recent'][$hash] = ['time'=>time(), 'id'=>$id, 'ref'=>$email->getName()];
+                saveRegistry($index);
+            }
+            $db->commit();
+            return ['id'=>$id, 'subject'=>$email->getSubject(), 'isPublished'=>false, 'result'=>$action];
+        } catch (Throwable $failure) {
+            if ($db->isTransactionActive()) {
+                $db->rollBack();
+            }
+            throw $failure;
+        }
+    }
+
+    try {
+        // Use Mautic's own entities without enabling Basic auth or changing API settings.
+        chdir('/var/www/html/docroot');
+        define('MAUTIC_ROOT_DIR', getcwd());
+        define('ELFINDER_IMG_PARENT_URL', 'media/bundles/fmelfinder');
+        date_default_timezone_set('UTC');
+        require 'app/config/bootstrap.php';
+        $app = new AppKernel($_SERVER['APP_ENV'], false);
+        $app->boot();
+        $manager = $app->getContainer()->get('doctrine')->getManager();
+        if (!chdir('/var/www/html/config/.mcp')) {
+            throw new RuntimeException('Storage unavailable');
+        }
+        if (!$props) {
+            // Limit returned data to IDs, display names and aggregate counters.
+            $query = match ($name) {
+                'list_contacts' => 'SELECT x.id, x.firstname, x.lastname FROM Mautic\LeadBundle\Entity\Lead x',
+                'list_segments' => 'SELECT x.id, x.name FROM Mautic\LeadBundle\Entity\LeadList x',
+                'email_stats' => 'SELECT x.id, x.name, x.sentCount, x.readCount FROM Mautic\EmailBundle\Entity\Email x',
+            };
+            $out = $manager->createQuery($query.' ORDER BY x.id DESC')->setMaxResults(50)->getArrayResult();
+            if ($name === 'list_contacts') {
+                $out = array_map(static fn($c) => ['id'=>$c['id'], 'name'=>trim($c['firstname'].' '.$c['lastname'])], $out);
+            }
+        } else {
+            $out = writeDraft($manager, $name, $a);
+        }
+        reply(['content'=>[['type'=>'text', 'text'=>json_encode($out, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)]]]);
+    } catch (Throwable $failure) {
+        $reason = in_array($failure->getMessage(), ['Draft outside MCP scope.', 'Draft renamed outside MCP.', 'Only an unlocked, unsent MCP draft can be edited.'], true) ? $failure->getMessage() : 'Mautic operation failed.';
+        reply(['isError'=>true, 'content'=>[['type'=>'text', 'text'=>$reason]]]);
+    }

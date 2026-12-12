@@ -1,0 +1,195 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mautic
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: mautic
+spec:
+  replicas: {{ .Values.workloads.mautic.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mautic
+  template:
+    metadata:
+      annotations:
+        checksum/mcp: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum | quote }}
+      labels:
+        app: mautic
+    spec:
+      # Service links would add MAUTIC_* and MYSQL_* variables that Mautic reads as config.
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      initContainers:
+        # The image's var/ belongs to www-data; uid 1000 needs a writable copy of its caches.
+        - name: prepare
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          securityContext:
+            {{- include "mautic.security" . | nindent 12 }}
+          image: {{ include "mautic.image" . }}
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              mkdir -p /data/config /data/logs /data/media/files /data/media/images
+              cp -R /var/www/html/var/* /var-rw/
+              # Replace only the stock proxy file from the previous chart.
+              if [ ! -e /data/config/parameters_local.php ] || cmp -s /bootstrap/proxy-only.php /data/config/parameters_local.php; then
+                cp /bootstrap/parameters_local.php /data/config/.parameters.tmp
+                mv /data/config/.parameters.tmp /data/config/parameters_local.php
+              fi
+              # Only the application password goes into the shared in-memory volume.
+              umask 077
+              mkdir -p /data/config/.mcp
+              for i in $(seq 1 60); do
+                if [ -s /data/credentials/current/user ]; then
+                  cp /data/credentials/current/user /db-auth/password
+                  exit 0
+                fi
+                sleep 3
+              done
+              echo "Missing database credentials. Check the MySQL prepare-db logs." >&2
+              exit 1
+          volumeMounts:
+            - name: db-auth
+              mountPath: /db-auth
+            - name: data
+              mountPath: /data
+            - name: var
+              mountPath: /var-rw
+            - name: bootstrap
+              mountPath: /bootstrap
+        - name: install
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          securityContext:
+            {{- include "mautic.security" . | nindent 12 }}
+          image: {{ include "mautic.image" . }}
+          command: ["bash", "/bootstrap/with-db.sh", "bash", "/bootstrap/install.sh"]
+          env:
+            {{- include "mautic.env" . | nindent 12 }}
+            - name: MAUTIC_ADMIN_EMAIL
+              value: "{{ .Values.olaresEnv.ADMIN_EMAIL | default (printf "admin@%s" .Values.user.zone) }}"
+            - name: MAUTIC_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mautic-app
+                  key: MAUTIC_ADMIN_PASSWORD
+          volumeMounts:
+            {{- include "mautic.mounts" . | nindent 12 }}
+            - name: bootstrap
+              mountPath: /bootstrap
+      containers:
+        - name: mautic
+          securityContext:
+            {{- include "mautic.security" . | nindent 12 }}
+          image: {{ include "mautic.image" . }}
+          command: ["bash", "/bootstrap/with-db.sh", "apache2-foreground"]
+          env:
+            {{- include "mautic.env" . | nindent 12 }}
+          ports:
+            - containerPort: 8080
+            - containerPort: 8081
+          # With an https site_url Mautic redirects plain-HTTP requests unless they come from a trusted proxy.
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - >-
+                  test "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Forwarded-Proto: https' http://127.0.0.1:8080/s/login)" = 200
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            {{- include "mautic.mounts" . | nindent 12 }}
+            - name: bootstrap
+              mountPath: /bootstrap
+            - name: bootstrap
+              mountPath: /opt/mautic-mcp/mcp.php
+              subPath: mcp.php
+            - name: bootstrap
+              mountPath: /etc/apache2/ports.conf
+              subPath: ports.conf
+            - name: bootstrap
+              mountPath: /etc/apache2/sites-available/000-default.conf
+              subPath: 000-default.conf
+        - name: cron
+          securityContext:
+            {{- include "mautic.security" . | nindent 12 }}
+          image: {{ include "mautic.image" . }}
+          command: ["bash", "/bootstrap/with-db.sh", "bash", "/bootstrap/cron.sh"]
+          env:
+            {{- include "mautic.env" . | nindent 12 }}
+          resources:
+            requests:
+              cpu: 20m
+              memory: 64Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            {{- include "mautic.mounts" . | nindent 12 }}
+            - name: bootstrap
+              mountPath: /bootstrap
+        - name: worker
+          securityContext:
+            {{- include "mautic.security" . | nindent 12 }}
+          image: {{ include "mautic.image" . }}
+          command: ["bash", "/bootstrap/with-db.sh", "bash", "/bootstrap/worker.sh"]
+          env:
+            {{- include "mautic.env" . | nindent 12 }}
+          resources:
+            requests:
+              cpu: 20m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          volumeMounts:
+            {{- include "mautic.mounts" . | nindent 12 }}
+            - name: bootstrap
+              mountPath: /bootstrap
+      volumes:
+        - name: smtp
+          secret:
+            secretName: mautic-smtp
+        - name: db-auth
+          emptyDir:
+            medium: Memory
+        - name: data
+          hostPath:
+            path: {{ .Values.userspace.appData }}
+            type: DirectoryOrCreate
+        - name: var
+          emptyDir: {}
+        - name: bootstrap
+          configMap:
+            name: mautic-bootstrap
