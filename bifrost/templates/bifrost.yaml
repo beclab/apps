@@ -22,15 +22,15 @@ spec:
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
-        fsGroup: 1000
       initContainers:
-        - name: fix-permissions
+        - name: seed-config
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
             - sh
             - '-c'
           args:
             - |
+              set -e
               mkdir -p /app/data/logs
               # Seed the gateway config.json ONCE from the chart default if absent, then
               # leave it alone -> the file lives on the writable appData volume and is
@@ -39,10 +39,12 @@ spec:
               # to appData), so on upgrade the file is absent here and gets seeded fresh
               # with the current SQLite wiring.
               if [ ! -f /app/data/config.json ]; then
-                cp /etc/bifrost-default/config.json /app/data/config.json
+                tmp=$(mktemp /app/data/.config.json.XXXXXX)
+                trap 'rm -f "$tmp"' EXIT
+                cp /etc/bifrost-default/config.json "$tmp"
+                mv "$tmp" /app/data/config.json
+                trap - EXIT
               fi
-              chown -R 1000:1000 /app/data
-              chmod -R 755 /app/data
           resources: { }
           volumeMounts:
             - name: bifrost-data
@@ -55,7 +57,12 @@ spec:
           terminationMessagePolicy: File
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       containers:
         - name: bifrost
           image: docker.io/maximhq/bifrost:v1.6.7
