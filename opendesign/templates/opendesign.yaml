@@ -24,7 +24,7 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
       initContainers:
-      - name: init-permissions
+      - name: init-config
         image: docker.io/beclab/aboveos-busybox:1.37.0
         imagePullPolicy: IfNotPresent
         command:
@@ -32,11 +32,8 @@ spec:
         - -c
         - |
           set -e
-          for d in /app/.od /tmp /app/.od/.config/opencode; do
-            mkdir -p "$d" && chown 1000:1000 "$d"
-          done
+          mkdir -p /app/.od/.config/opencode
           printf '%s\n' '{"permission":{"external_directory":{"/app/**":"allow"},"bash":{"*":"allow"},"read":{"*":"allow"},"write":{"*":"allow"}}}' > /app/.od/.config/opencode/opencode.json
-          chown 1000:1000 /app/.od/.config/opencode/opencode.json
           APP_CONFIG=/app/.od/app-config.json
           if [ ! -f "$APP_CONFIG" ]; then
             cat > "$APP_CONFIG" <<'EOF'
@@ -63,27 +60,33 @@ spec:
             } < "$APP_CONFIG" > "$tmp"
             mv "$tmp" "$APP_CONFIG"
           fi
-          chown 1000:1000 "$APP_CONFIG"
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         volumeMounts:
         - name: app-data
           mountPath: /app/.od
-        - name: tmp
-          mountPath: /tmp
       containers:
       - name: opendesign
-        image: docker.io/beclab/harveyff-opendesign:0.26.1-1
+        image: docker.io/beclab/harveyff-opendesign:0.27.0-4
         imagePullPolicy: IfNotPresent
         env:
         - name: HOME
           value: /app/.od
         - name: PATH
-          value: /opt/opencode/bin:/usr/local/bin:/usr/bin:/bin
+          value: /opt/opencode/bin:/opt/vela/bin:/usr/local/bin:/usr/bin:/bin
+        - name: VELA_BIN
+          value: /opt/vela/bin/vela
         - name: OPENCODE_CONFIG_CONTENT
           value: '{"permission":{"external_directory":{"/app/**":"allow"},"bash":{"*":"allow"},"read":{"*":"allow"},"write":{"*":"allow"}}}'
         - name: OD_OPENCODE_MAX_OUTPUT_TOKENS
           value: "65536"
+        - name: OD_THINKING_TOKEN_BUDGET
+          value: {{ .Values.olaresEnv.OD_THINKING_TOKEN_BUDGET | default "2000" | quote }}
         - name: OD_CHAT_RUN_INACTIVITY_TIMEOUT_MS
           value: "1800000"
         - name: NODE_ENV
