@@ -1,0 +1,253 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: suparagent-bootstrap
+  namespace: {{ .Release.Namespace }}
+data:
+  # The server image ships neither file, so the update check falls back to an old
+  # hardcoded version and reports the running release as an update.
+  compose.yaml: ""
+  CHANGELOG.md: |
+    ## {{ .Chart.AppVersion }}
+  init_key.py: |-
+    """Persist the Fernet key before the first migration. Never print it."""
+    import asyncio
+    import base64
+    import os
+    from pathlib import Path
+    import secrets
+    import tempfile
+
+    KEY = Path("/data/.suparagent/token.key")
+
+
+    async def initialized():
+        import asyncpg
+
+        conn = await asyncpg.connect(
+            host=os.environ["POSTGRES_HOST"], port=int(os.environ["POSTGRES_PORT"]),
+            user=os.environ["POSTGRES_USER"], password=os.environ["POSTGRES_PASSWORD"],
+            database=os.environ["POSTGRES_DB"], timeout=15,
+        )
+        try:
+            return await conn.fetchval("SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = current_schema())")
+        finally:
+            await conn.close()
+
+
+    def validate(value):
+        if len(value) != 44 or len(base64.b64decode(value, altchars=b"-_", validate=True)) != 32:
+            raise ValueError("Invalid token key. Restore the original key before starting.")
+
+
+    def main():
+        legacy = os.environ.get("LEGACY_TOKEN_KEY", "")
+        if KEY.exists():
+            saved = KEY.read_text(encoding="ascii")
+            validate(saved)
+            if legacy and saved != legacy:
+                raise RuntimeError("Stored and legacy keys differ. Check the database backup.")
+            return
+        if not legacy and asyncio.run(initialized()):
+            raise RuntimeError("Existing database without token key. Restore /data/.suparagent/token.key.")
+        value = legacy or base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
+        validate(value)
+        KEY.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=KEY.parent, delete=False) as f:
+            f.write(value.encode("ascii"))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f.name, KEY)
+
+
+    if __name__ == "__main__":
+        main()
+  init_owner.py: |-
+    # Sets the owner passphrase on first start only. Upstream expects it to be set from
+    # the server's shell, which an Olares user does not have.
+    import asyncio
+    import os
+
+    from app.auth import store
+    from app.db.session import AsyncSessionLocal, engine
+
+
+    async def main() -> None:
+        passphrase = os.environ.get("SUPARAGENT_OWNER_PASSPHRASE", "")
+        if not passphrase:
+            return
+        try:
+            async with AsyncSessionLocal() as db:
+                if await store.owner_configured(db):
+                    return
+                await store.set_passphrase(db, passphrase, first_time_only=True)
+                print("Owner passphrase set from the install settings.")
+        finally:
+            await engine.dispose()
+
+
+    asyncio.run(main())
+  install_claude.py: |-
+    """Install a verified CLI with bounded retries, using disk for temporary files."""
+    import gzip
+    import hashlib
+    import os
+    from pathlib import Path
+    import shutil
+    import signal
+    import tarfile
+    import tempfile
+    import time
+    import urllib.request
+
+    VERSION = os.environ["CLAUDE_CODE_VERSION"]
+    SHA256 = os.environ["CLAUDE_CODE_SHA256"]
+    LINK = Path(os.environ["LOCAL_CLAUDE_CLI_PATH"])
+    ROOT = LINK.parent.parent
+    TARGET = ROOT / f"claude-{VERSION}" / "claude"
+    URL = ("https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/"
+           f"claude-code-linux-x64-{VERSION}.tgz")
+
+
+    def verified(path):
+        if not path.is_file() or path.is_symlink():
+            return False
+        with path.open("rb") as src:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: src.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest() == SHA256
+
+
+    def download():
+        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            binary = Path(tmp) / "claude"
+            with urllib.request.urlopen(URL, timeout=20) as response:
+                with gzip.GzipFile(fileobj=response) as stream, tarfile.open(
+                    fileobj=stream, mode="r|", bufsize=65536
+                ) as archive:
+                    for member in archive:
+                        if member.name == "package/claude" and member.isfile():
+                            if member.size > 512 * 1024 * 1024:
+                                raise ValueError("Oversized executable")
+                            with archive.extractfile(member) as src, binary.open("wb") as dst:
+                                shutil.copyfileobj(src, dst, 65536)
+                            break
+            if not verified(binary):
+                raise ValueError("Claude executable failed verification")
+            binary.chmod(0o755)
+            binary.replace(TARGET)
+
+
+    def timeout(*_):
+        raise TimeoutError("Download deadline exceeded")
+
+
+    def main():
+        TARGET.parent.mkdir(parents=True, exist_ok=True)
+        LINK.parent.mkdir(parents=True, exist_ok=True)
+        if not verified(TARGET):
+            LINK.unlink(missing_ok=True)
+            signal.signal(signal.SIGALRM, timeout)
+            for attempt in (1, 2):
+                try:
+                    signal.alarm(180)
+                    download()
+                    break
+                except (OSError, ValueError, tarfile.TarError, EOFError) as exc:
+                    print(f"Claude Code attempt {attempt} failed: {exc}", flush=True)
+                    if attempt == 2:
+                        raise
+                    time.sleep(2)
+                finally:
+                    signal.alarm(0)
+        TARGET.chmod(0o755)
+        pending = LINK.with_suffix(".new")
+        pending.unlink(missing_ok=True)
+        pending.symlink_to(TARGET)
+        pending.replace(LINK)
+        for old in ROOT.glob("claude-*"):
+            if old != TARGET.parent:
+                shutil.rmtree(old, ignore_errors=True)
+
+
+    if __name__ == "__main__":
+        main()
+  olares_defaults.py: |-
+    # Runs once per data folder. When Olares Router answers, connects the OpenAI-compatible
+    # engine to its default-chat model, makes Claude (also on Router) the default engine when
+    # its CLI is installed, and skips the first-run guide, as "Set up later" does.
+    # Without Router nothing changes and the guide runs as upstream ships it.
+    import asyncio
+    import json
+    import os
+    import time
+    import urllib.request
+    from pathlib import Path
+
+    from app.db.session import AsyncSessionLocal, engine
+    from app.services import engine_config, engine_preference
+    from app.services import onboarding as onboarding_state
+    from app.services.openai_chat_adapter import OpenAIChatAdapter
+    from app.services.thread_runtime import LOCAL_OWNER_ID
+
+    MARKER = Path("/data/.olares-defaults-v2")
+    MODEL = "default-chat"
+
+
+    def router_answers(base_url: str) -> bool:
+        try:
+            with urllib.request.urlopen(base_url + "/models", timeout=4) as response:
+                return response.status == 200 and any(
+                    isinstance(row, dict)
+                    and row.get("readiness") in (None, "ready")
+                    and (row.get("id") == MODEL or (
+                        row.get("mode") == "chat" and row.get("readiness") == "ready"
+                    ))
+                    for row in json.load(response)["data"]
+                )
+        except Exception:  # noqa: BLE001
+            return False
+
+
+    async def apply(base_url: str) -> None:
+        try:
+            async with AsyncSessionLocal() as db:
+                state, has_agents = await onboarding_state.load(db, LOCAL_OWNER_ID)
+                if (has_agents or (state and state["status"] != "pending")
+                        or engine_preference.preference_file_path().exists()):
+                    return
+                if await engine_config.load(db, LOCAL_OWNER_ID, "openai_compat") is not None:
+                    return
+                config = OpenAIChatAdapter().validate_config({"base_url": base_url, "model": MODEL}, None)
+                await engine_config.save(db, LOCAL_OWNER_ID, "openai_compat", config)
+                print(f"Connected the OpenAI-compatible engine to Olares Router ({MODEL}).")
+                if Path(os.environ.get("LOCAL_CLAUDE_CLI_PATH", "")).is_file():
+                    engine_preference.write_preference("claude")
+                else:
+                    engine_preference.write_preference("openai_compat", MODEL)
+            async with AsyncSessionLocal() as db:
+                state, has_agents = await onboarding_state.load(db, LOCAL_OWNER_ID)
+                state = state or onboarding_state.fresh_state(existing_agents=has_agents)
+                if not has_agents and state["status"] == "pending":
+                    await onboarding_state.skip(db, LOCAL_OWNER_ID, state["version"])
+                    print("First-run guide skipped; reopen it from Settings at any time.")
+        finally:
+            await engine.dispose()
+
+
+    def main() -> None:
+        base_url = os.environ.get("OLARES_ROUTER_BASE_URL", "").rstrip("/")
+        if MARKER.exists() or not base_url:
+            return
+        for delay in (0, 2, 4):
+            time.sleep(delay)
+            if router_answers(base_url):
+                asyncio.run(apply(base_url))
+                MARKER.touch()
+                return
+        print("Router default-chat unavailable. Use setup or restart to retry.")
+
+
+    if __name__ == "__main__":
+        main()

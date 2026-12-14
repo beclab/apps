@@ -1,0 +1,144 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: suparagent
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.workloads.suparagent.replicaCount }}
+  # One server process per data folder: upstream refuses a second one.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: suparagent
+  template:
+    metadata:
+      labels:
+        app: suparagent
+      annotations:
+        checksum/bootstrap: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      # The Service is named suparagent, so service links would override SUPARAGENT_PORT.
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      initContainers:
+        # Runs the migration and sets the first owner passphrase here, so the passphrase
+        # never enters the server's environment, which agent processes can read.
+        - name: init-owner
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: docker.io/beclab/anil-matcha-suparagent:v{{ .Chart.AppVersion }}
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              mkdir -p /data/workspace /data/attachments /data/decisions /data/engines /data/auth-limits /data/cli
+              python /bootstrap/init_key.py
+              unset LEGACY_TOKEN_KEY
+              TOKEN_ENCRYPTION_KEYS="$(cat /data/.suparagent/token.key)"
+              test -n "$TOKEN_ENCRYPTION_KEYS"
+              export TOKEN_ENCRYPTION_KEYS
+              python -m app.server migrate
+              PYTHONPATH=/app/backend python /bootstrap/init_owner.py
+          env:
+            {{- include "suparagent.env" . | nindent 12 }}
+            - name: LEGACY_TOKEN_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: suparagent-keys
+                  key: TOKEN_ENCRYPTION_KEYS
+                  optional: true
+            - name: SUPARAGENT_OWNER_PASSPHRASE
+              valueFrom:
+                secretKeyRef:
+                  name: suparagent-app
+                  key: SUPARAGENT_OWNER_PASSPHRASE
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: bootstrap
+              mountPath: /bootstrap
+              readOnly: true
+      containers:
+        - name: suparagent
+          image: docker.io/beclab/anil-matcha-suparagent:v{{ .Chart.AppVersion }}
+          # Olares defaults run here rather than in an initContainer: they call Router,
+          # which needs the network sidecar that only runs beside this container.
+          command:
+            - tini
+            - --
+            - sh
+            - -c
+            - |
+              set -e
+              TOKEN_ENCRYPTION_KEYS="$(cat /data/.suparagent/token.key)"
+              test -n "$TOKEN_ENCRYPTION_KEYS"
+              export TOKEN_ENCRYPTION_KEYS
+              if ! python /bootstrap/install_claude.py; then
+                echo "Claude Code unavailable. Chat remains available. Restart to retry." >&2
+                export LOCAL_CLAUDE_CLI_PATH=""
+              fi
+              PYTHONPATH=/app/backend python /bootstrap/olares_defaults.py || echo "Olares defaults were not applied."
+              exec python -m app.server
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            {{- include "suparagent.env" . | nindent 12 }}
+            - name: CLAUDE_CODE_VERSION
+              value: "{{ .Values.claudeCode.version }}"
+            - name: CLAUDE_CODE_SHA256
+              value: "{{ .Values.claudeCode.sha256 }}"
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: '4'
+              memory: 4Gi
+          startupProbe:
+            exec:
+              command: {{ include "suparagent.healthCommand" . }}
+            periodSeconds: 5
+            timeoutSeconds: 5
+            # The first start downloads Claude Code (about 300 MB).
+            failureThreshold: 240
+          readinessProbe:
+            exec:
+              command: {{ include "suparagent.healthCommand" . }}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: {{ include "suparagent.healthCommand" . }}
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: bootstrap
+              mountPath: /bootstrap
+              readOnly: true
+            - name: bootstrap
+              mountPath: /app/compose.yaml
+              subPath: compose.yaml
+              readOnly: true
+            - name: bootstrap
+              mountPath: /app/CHANGELOG.md
+              subPath: CHANGELOG.md
+              readOnly: true
+      volumes:
+        - name: data
+          hostPath:
+            path: {{ .Values.userspace.appData }}
+            type: DirectoryOrCreate
+        - name: bootstrap
+          configMap:
+            name: suparagent-bootstrap
