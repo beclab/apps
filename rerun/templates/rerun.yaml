@@ -1,0 +1,188 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rerun
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.workloads.rerun.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: rerun
+  template:
+    metadata:
+      annotations:
+        checksum/gateway: {{ include (print $.Template.BasePath "/gateway.yaml") . | sha256sum | quote }}
+        checksum/mail: {{ include "rerun.mailSettings" . | sha256sum | quote }}
+        checksum/supabase: {{ include "rerun.clientKeys" . | sha256sum | quote }}
+      labels:
+        app: rerun
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      initContainers:
+        - name: prepare-database
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            privileged: false
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          image: {{ .Values.images.web | quote }}
+          command: ["node","/opt/rerun/install.mjs"]
+          env:
+            - name: INSTALLATION_SECRET
+              valueFrom: {secretKeyRef: {name: rerun-installer, key: INSTALLATION_SECRET}}
+            - name: SHARED_SERVICE_KEY
+              valueFrom: {secretKeyRef: {name: rerun-installer, key: SUPABASE_SECRET_KEY}}
+            - {name: SHARED_SUPABASE_URL, value: "https://{{ include "rerun.supabaseHost" . }}"}
+            - name: POOL_HOST
+              valueFrom: {fieldRef: {fieldPath: status.hostIP}}
+            - {name: POOL_PORT, value: {{ include "rerun.sessionPoolPort" . | quote }}}
+          resources: {requests: {cpu: 50m, memory: 96Mi}, limits: {cpu: 500m, memory: 256Mi}}
+          volumeMounts:
+            - {name: private-config, mountPath: /run/rerun}
+        - name: migrate-auth
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            privileged: false
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          image: supabase/gotrue:v2.197.0
+          command: ["sh","-ec","set -a; . /run/rerun/auth.env; exec auth migrate"]
+          env:
+            - {name: GOTRUE_API_HOST, value: "127.0.0.1"}
+            - {name: GOTRUE_API_PORT, value: "9999"}
+            - {name: GOTRUE_DB_DRIVER, value: postgres}
+            - {name: DB_NAMESPACE, value: auth}
+            - {name: GOTRUE_JWT_AUD, value: authenticated}
+            - {name: GOTRUE_SITE_URL, value: "https://{{ .Values.domain.rerun }}"}
+            - {name: API_EXTERNAL_URL, value: "https://{{ .Values.domain.rerun }}/auth/v1"}
+            - {name: GOTRUE_EXTERNAL_EMAIL_ENABLED, value: "true"}
+            - {name: GOTRUE_DISABLE_SIGNUP, value: "true"}
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {cpu: 500m, memory: 256Mi}}
+          volumeMounts:
+            - {name: private-config, mountPath: /run/rerun/auth.env, subPath: auth.env, readOnly: true}
+        - name: migrate-workspace
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            privileged: false
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          image: {{ .Values.images.web | quote }}
+          command: ["node","/opt/rerun/migrate.mjs"]
+          resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {cpu: 500m, memory: 512Mi}}
+          volumeMounts:
+            - {name: private-config, mountPath: /run/rerun/migration.json, subPath: migration.json, readOnly: true}
+      containers:
+        - name: workspace-auth
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          image: supabase/gotrue:v2.197.0
+          command: ["sh","-ec","set -a; . /run/rerun/auth.env; exec auth"]
+          env:
+            - {name: GOTRUE_API_HOST, value: "127.0.0.1"}
+            - {name: GOTRUE_API_PORT, value: "9999"}
+            - {name: GOTRUE_DB_DRIVER, value: postgres}
+            - {name: DB_NAMESPACE, value: auth}
+            - {name: GOTRUE_JWT_AUD, value: authenticated}
+            - {name: GOTRUE_SITE_URL, value: "https://{{ .Values.domain.rerun }}"}
+            - {name: API_EXTERNAL_URL, value: "https://{{ .Values.domain.rerun }}/auth/v1"}
+            - {name: GOTRUE_EXTERNAL_EMAIL_ENABLED, value: "true"}
+            - {name: GOTRUE_DISABLE_SIGNUP, value: "true"}
+          resources: {requests: {cpu: 25m, memory: 48Mi}, limits: {cpu: 250m, memory: 192Mi}}
+          volumeMounts:
+            - {name: private-config, mountPath: /run/rerun/auth.env, subPath: auth.env, readOnly: true}
+        - name: workspace-rest
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          image: postgrest/postgrest:v14.18
+          command: ["/bin/postgrest"]
+          args: ["/run/rerun/rest.conf"]
+          resources: {requests: {cpu: 25m, memory: 48Mi}, limits: {cpu: 250m, memory: 192Mi}}
+          volumeMounts:
+            - {name: private-config, mountPath: /run/rerun/rest.conf, subPath: rest.conf, readOnly: true}
+        - name: workspace-events-files
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          image: {{ .Values.images.web | quote }}
+          command: ["node","/opt/rerun/bridge.mjs"]
+          resources: {requests: {cpu: 25m, memory: 96Mi}, limits: {cpu: 500m, memory: 512Mi}}
+          volumeMounts:
+            - {name: files, mountPath: /var/lib/rerun-files}
+            - {name: private-config, mountPath: /run/rerun/bridge.json, subPath: bridge.json, readOnly: true}
+        - name: router-client
+          image: {{ .Values.images.web | quote }}
+          command: ["node", "/opt/rerun/router.mjs"]
+          env:
+            - {name: OLARES_ROUTER_URL, value: "https://router.{{ .Values.user.zone }}"}
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          resources: {requests: {cpu: 10m, memory: 48Mi}, limits: {cpu: 500m, memory: 512Mi}}
+        - name: gateway
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          image: nginxinc/nginx-unprivileged:1.28-alpine
+          ports:
+            - {name: http, containerPort: 8080}
+          readinessProbe:
+            tcpSocket: {port: http}
+          resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {cpu: 100m, memory: 64Mi}}
+          volumeMounts:
+            - {name: gateway, mountPath: /etc/nginx/conf.d/default.conf, subPath: default.conf}
+        - name: rerun
+          image: {{ .Values.images.web | quote }}
+          command: ["/opt/rerun/web-start.sh"]
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          ports:
+            - {name: next, containerPort: 3000}
+          readinessProbe:
+            tcpSocket: {port: next}
+            periodSeconds: 5
+          envFrom:
+            - secretRef: {name: rerun-keys}
+          env:
+            - {name: NEXT_PUBLIC_APP_URL, value: "https://{{ .Values.domain.rerun }}"}
+            - name: NEXT_PUBLIC_SUPABASE_URL
+              value: "https://{{ .Values.domain.rerun }}"
+            - {name: SUPABASE_INTERNAL_URL, value: "http://127.0.0.1:8080"}
+            - {name: FOREMAN_HUB_TOKEN_REQUIRED, value: "1"}
+            - {name: RERUN_ENGINE_URL, value: "http://engine:3000"}
+            - {name: RERUN_ENGINE_BROWSER_URL, value: "https://{{ .Values.domain.engine }}"}
+          resources: {requests: {cpu: 200m, memory: 512Mi}, limits: {cpu: "1", memory: 2Gi}}
+          volumeMounts:
+            - {name: private-config, mountPath: /run/rerun/web.env, subPath: web.env, readOnly: true}
+      volumes:
+        - name: files
+          persistentVolumeClaim: {claimName: rerun-files}
+        - name: private-config
+          emptyDir: {medium: Memory}
+        - name: gateway
+          configMap: {name: rerun-gateway}
+
+
+
+
