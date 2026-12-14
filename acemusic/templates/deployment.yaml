@@ -1,0 +1,174 @@
+# One Pod, three containers talking over localhost:
+#   web       nginx: the only entrance. / is ACE Music's own page and API
+#             (acemusic on 127.0.0.1:23765), with the Olares overlay
+#             (overlay.css/js) injected into the page; while the service is
+#             not up yet it shows loading.html, which embeds the Model Console.
+#   console   llm-init comfyui mode: downloads the models in app-config.json
+#             (resumable, sha256-verified) into the shared models folder.
+#   acemusic  the only container with a GPU: an unmodified upstream build;
+#             files/entrypoint.sh waits for the console, then runs
+#             `acemusic serve` (BF16 vLLM language model, PyTorch DiT and decoder).
+# Models live in appCommon so every user's install shares one copy; the song
+# library, settings and caches go to appData.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: acemusic
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    # app-service's gpu-limit webhook reads this from the Deployment's own
+    # metadata and writes nvidia.com/gpu + nvidia.com/gpumem (the manifest's
+    # requiredGPUMemory) + runtimeClassName nvidia into this container.
+    applications.app.bytetrade.io/gpu-inject: "acemusic"
+spec:
+  replicas: {{ .Values.workloads.acemusic.replicaCount }}
+  # hostPath volumes and a single GPU cannot roll.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: acemusic
+  template:
+    metadata:
+      labels:
+        app: acemusic
+      annotations:
+        checksum/files: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 20
+      containers:
+      - name: web
+        image: {{ .Values.images.web }}
+        imagePullPolicy: {{ .Values.imagePullPolicy }}
+        ports:
+        - containerPort: 8080
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: "1"
+            memory: 256Mi
+        volumeMounts:
+        - name: files
+          mountPath: /etc/nginx/conf.d/default.conf
+          subPath: nginx.conf
+        - name: files
+          mountPath: /usr/share/nginx/html/loading.html
+          subPath: loading.html
+        - name: files
+          mountPath: /usr/share/nginx/html/_acemusic/overlay.css
+          subPath: overlay.css
+        - name: files
+          mountPath: /usr/share/nginx/html/_acemusic/overlay.js
+          subPath: overlay.js
+        readinessProbe:
+          httpGet:
+            path: /_acemusic/healthz
+            port: 8080
+          periodSeconds: 10
+      - name: console
+        image: {{ .Values.images.console }}
+        imagePullPolicy: {{ .Values.imagePullPolicy }}
+        args: ["comfyui"]
+        env:
+        - name: COMFY_APP_CONFIG
+          value: /etc/comfy-app/app-config.json
+        - name: COMFY_MODELS_DIR
+          value: /data/appCommon/acemusic/models
+        # The console's "backend" probe asks GET <url>/system_stats; nginx
+        # answers that path with ACE Music's GET /api/info.
+        - name: COMFYUI_URL
+          value: http://127.0.0.1:8080/_acemusic/probe
+        - name: PORT
+          value: "8090"
+        {{- $hfToken := (.Values.olaresEnv | default dict).HF_TOKEN | default "" }}
+        {{- if $hfToken }}
+        - name: HF_TOKEN
+          value: {{ $hfToken | quote }}
+        {{- end }}
+        {{- $hfEndpoint := (.Values.olaresEnv | default dict).HF_ENDPOINT | default "" }}
+        {{- if $hfEndpoint }}
+        - name: HF_ENDPOINT
+          value: {{ $hfEndpoint | quote }}
+        {{- end }}
+        ports:
+        - containerPort: 8090
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: "2"
+            memory: 512Mi
+        volumeMounts:
+        - name: app-common
+          mountPath: /data/appCommon
+        - name: app-data
+          mountPath: /data/appData
+        - name: files
+          mountPath: /etc/comfy-app/app-config.json
+          subPath: app-config.json
+        livenessProbe:
+          httpGet:
+            path: /livez
+            port: 8090
+          periodSeconds: 20
+      - name: acemusic
+        image: {{ .Values.images.engine }}
+        imagePullPolicy: {{ .Values.imagePullPolicy }}
+        command: ["tini", "--", "sh", "/etc/acemusic/entrypoint.sh"]
+        env:
+        - name: CONSOLE_URL
+          value: http://127.0.0.1:8090
+        - name: ACEMUSIC_MODELS
+          value: /data/appCommon/acemusic/models
+        - name: ACEMUSIC_OUT
+          value: /data/appData/outputs
+        - name: ACEMUSIC_PORT
+          value: "23765"
+        - name: HOME
+          value: /data/appData/home
+        - name: XDG_DATA_HOME
+          value: /data/appData/share
+        - name: XDG_CONFIG_HOME
+          value: /data/appData/config
+        - name: XDG_CACHE_HOME
+          value: /data/appData/cache
+        ports:
+        - containerPort: 23765
+        resources:
+          requests:
+            cpu: "1"
+            memory: 8Gi
+          limits:
+            cpu: "16"
+            memory: 32Gi
+        volumeMounts:
+        - name: app-common
+          mountPath: /data/appCommon
+        - name: app-data
+          mountPath: /data/appData
+        # vLLM's worker processes share tensors through /dev/shm.
+        - name: dshm
+          mountPath: /dev/shm
+        - name: files
+          mountPath: /etc/acemusic/entrypoint.sh
+          subPath: entrypoint.sh
+      volumes:
+      - name: files
+        configMap:
+          name: acemusic-files
+      - name: app-common
+        hostPath:
+          path: {{ .Values.userspace.appCommon }}
+          type: DirectoryOrCreate
+      - name: app-data
+        hostPath:
+          path: {{ .Values.userspace.appData }}
+          type: DirectoryOrCreate
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 2Gi
