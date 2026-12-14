@@ -1,0 +1,62 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sim-proxy
+  namespace: {{ .Release.Namespace }}
+data:
+  nginx.conf: |
+    worker_processes 1;
+    pid /tmp/nginx.pid;
+    error_log /dev/stderr warn;
+    events { worker_connections 1024; }
+    http {
+      access_log off;
+      client_body_temp_path /tmp/client;
+      proxy_temp_path /tmp/proxy;
+      fastcgi_temp_path /tmp/fastcgi;
+      uwsgi_temp_path /tmp/uwsgi;
+      scgi_temp_path /tmp/scgi;
+      map $http_upgrade $conn { default upgrade; '' close; }
+      server {
+        listen 8080;
+        client_max_body_size 0;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $conn;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        location /socket.io/ { proxy_pass http://127.0.0.1:3002; }
+        location / { proxy_pass http://127.0.0.1:3000; }
+      }
+      server {
+        listen 8081;
+        client_max_body_size 100m;
+        location ~ "^/api/mcp/serve/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" {
+          if ($http_x_api_key = "") { return 401; }
+          proxy_http_version 1.1;
+          proxy_set_header Host $host;
+          proxy_set_header X-Forwarded-Proto https;
+          proxy_set_header Connection "";
+          proxy_set_header Cookie "";
+          proxy_buffering off;
+          proxy_read_timeout 3600s;
+          proxy_pass http://127.0.0.1:3000;
+        }
+        location / { return 404; }
+      }
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sim
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector: {app: sim}
+  ports:
+    - {name: http, port: 8080, targetPort: 8080}
+    - {name: mcp, port: 8081, targetPort: 8081}
