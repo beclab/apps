@@ -1,0 +1,157 @@
+{{- $multicaDomainENV := split "," .Values.domain.multica -}}
+{{- $multicaDomain := index $multicaDomainENV "_0" -}}
+{{- $appUrl := printf "https://%s" $multicaDomain -}}
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: multica
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: multica
+spec:
+  replicas: {{ .Values.workloads.multica.replicaCount }}
+  selector:
+    matchLabels:
+      app: multica
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: multica
+    spec:
+      enableServiceLinks: false
+      initContainers:
+        - name: wait-for-postgres
+          image: docker.io/beclab/wait-for:0.1.0
+          args:
+            - "-it"
+            - "{{ .Values.postgres.host }}:{{ .Values.postgres.port }}"
+      containers:
+        - name: multica
+          image: docker.io/beclab/multica-ai-multica-web:v0.14.3
+          ports:
+            - containerPort: 3000
+              protocol: TCP
+          env:
+            - name: HOSTNAME
+              value: "0.0.0.0"
+            # Same-pod loopback avoids Olares mesh 401 on cross-pod http://backend:8080
+            # and keeps browser traffic same-origin (no CSRF cross-domain failures).
+            - name: REMOTE_API_URL
+              value: "http://127.0.0.1:8080"
+          volumeMounts:
+            - name: web-cache
+              mountPath: /app/apps/web/.next/cache
+          readinessProbe:
+            tcpSocket:
+              port: 3000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 768Mi
+        - name: backend
+          image: docker.io/beclab/multica-ai-multica-backend:v0.14.3
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          env:
+            - name: PORT
+              value: "8080"
+            - name: APP_ENV
+              value: "production"
+            - name: ALLOW_SIGNUP
+              value: {{ .Values.olaresEnv.ALLOW_SIGNUP | default "true" | quote }}
+            - name: FRONTEND_ORIGIN
+              value: {{ $appUrl | quote }}
+            - name: MULTICA_APP_URL
+              value: {{ $appUrl | quote }}
+            - name: MULTICA_PUBLIC_URL
+              value: {{ $appUrl | quote }}
+            - name: GOOGLE_REDIRECT_URI
+              value: {{ printf "%s/auth/callback" $appUrl | quote }}
+            - name: MULTICA_VCS_INTEGRATION_ENABLED
+              value: "true"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: DATABASE_URL
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: JWT_SECRET
+            {{- if and (eq (toString .Values.olaresEnv.USE_SYSTEM_SMTP_SETTINGS) "true") (eq (toString .Values.olaresEnv.SMTP_ENABLED) "true") }}
+            - name: SMTP_HOST
+              value: {{ .Values.olaresEnv.SMTP_HOST | quote }}
+            - name: SMTP_PORT
+              value: {{ .Values.olaresEnv.SMTP_PORT | default "587" | quote }}
+            {{- if .Values.olaresEnv.SMTP_USER }}
+            - name: SMTP_USERNAME
+              value: {{ .Values.olaresEnv.SMTP_USER | quote }}
+            {{- end }}
+            - name: SMTP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: SMTP_PASSWORD
+            {{- if .Values.olaresEnv.SMTP_FROM }}
+            - name: SMTP_FROM_EMAIL
+              value: {{ .Values.olaresEnv.SMTP_FROM | quote }}
+            - name: RESEND_FROM_EMAIL
+              value: {{ .Values.olaresEnv.SMTP_FROM | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.olaresEnv.RESEND_API_KEY }}
+            - name: RESEND_API_KEY
+              value: {{ .Values.olaresEnv.RESEND_API_KEY | quote }}
+            - name: RESEND_FROM_EMAIL
+              value: {{ .Values.olaresEnv.RESEND_FROM_EMAIL | default "noreply@multica.ai" | quote }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 40
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+          volumeMounts:
+            - name: uploads
+              mountPath: /app/data/uploads
+      volumes:
+        - name: web-cache
+          emptyDir: {}
+        - name: uploads
+          hostPath:
+            type: DirectoryOrCreate
+            {{- if .Values.sysVersion }}
+              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
+            path: "{{ .Values.userspace.appData }}"
+              {{- else }}
+            path: "{{ .Values.userspace.appData }}/multica"
+              {{- end }}
+            {{- else }}
+            path: "{{ .Values.userspace.appData }}/multica"
+            {{- end }}
+      restartPolicy: Always
