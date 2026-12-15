@@ -20,26 +20,6 @@ spec:
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
-        fsGroup: 1000
-        fsGroupChangePolicy: OnRootMismatch
-      initContainers:
-      - name: init-chmod-surrealdb
-        image: "docker.io/beclab/aboveos-busybox:1.37.0"
-        command:
-          - sh
-          - '-c'
-          - |
-            set -e
-            mkdir -p /app-data-root
-            chown -R 1000:1000 /app-data-root
-            find /app-data-root -type d -exec chmod 775 {} +
-            find /app-data-root -type f -exec chmod 664 {} +
-        volumeMounts:
-          - name: surrealdbdata
-            mountPath: /app-data-root
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
       containers:
       - name: surrealdb
         image: "docker.io/surrealdb/surrealdb:v2"
@@ -113,56 +93,14 @@ spec:
         io.kompose.service: opennotebook
     spec:
       initContainers:
-      - name: init-chmod-data
-        image: "docker.io/beclab/aboveos-busybox:1.37.0"
-        command:
-          - sh
-          - '-c'
-          - |
-            chown -R 1000:1000 /app-data-root
-        volumeMounts:
-          - name: appdata
-            mountPath: /app-data-root
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
-      - name: migrate-legacy-dirs
-        image: "docker.io/beclab/aboveos-busybox:1.37.0"
-        command:
-          - sh
-          - '-c'
-          - |
-            set -e
-            for sub in uploads config; do
-              src="/mnt/legacy/$sub"
-              dst="/app-data-root/$sub"
-              if [ -d "$src" ] && [ -n "$(ls -A "$src" 2>/dev/null)" ]; then
-                mkdir -p "$dst"
-                if [ -z "$(ls -A "$dst" 2>/dev/null)" ]; then
-                  echo "[migrate-opennotebook] copying legacy $sub into /app/data/$sub..."
-                  cp -a "$src/." "$dst/"
-                else
-                  echo "[migrate-opennotebook] skip $sub (destination already has data)"
-                fi
-              fi
-            done
-        volumeMounts:
-          - name: appdata
-            mountPath: /app-data-root
-          - name: legacy-uploads
-            mountPath: /mnt/legacy/uploads
-          - name: legacy-config
-            mountPath: /mnt/legacy/config
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
-      containers:
-      - name: opennotebook
+      - name: prepare-notebook
         image: "docker.io/lfnovo/open_notebook:1.14.0"
         command:
           - sh
           - '-c'
           - |
+            set -e
+            cp /app/open_notebook/graphs/source.py /patched/source.py
             python3 << 'PATCH_EOF'
             import pathlib
             patched = []
@@ -171,7 +109,7 @@ spec:
             # Upstream still sets audio_provider/audio_model but does not wire the
             # linked credential into content-core/esperanto for STT calls.
             # Track: lfnovo/open-notebook (#654, #676, esperanto#103).
-            f = pathlib.Path('/app/open_notebook/graphs/source.py')
+            f = pathlib.Path('/patched/source.py')
             marker = '# OLARES HOTFIX: route STT credential by stt_model.credential'
             anchor = (
                 '                config_kwargs["audio_provider"] = stt_model.provider\n'
@@ -214,9 +152,63 @@ spec:
             else:
                 print('=== Open Notebook hotfix: no patches applied (already patched or upstream changed) ===')
             PATCH_EOF
+            python3 - <<'PYSQL'
+            import contextlib
+            import os
+            import shutil
+            import sqlite3
+            import tempfile
+            from pathlib import Path
+
+            source = Path('/app-data-root/sqlite-db/checkpoints.sqlite')
+            target = Path('/checkpoints/checkpoints.sqlite')
+            if source.parent.is_symlink() or any(p.is_symlink() for p in (source, target, Path(str(source)+'-wal'), Path(str(source)+'-journal'))):
+                raise RuntimeError('Unexpected checkpoint symlink')
+            if not target.exists() and source.exists():
+                # Recreate stops the previous writer before this init runs. SQLite
+                # recovers the private copy, including any WAL or rollback journal.
+                with tempfile.TemporaryDirectory(dir=target.parent) as stage:
+                    copy = Path(stage) / 'old.sqlite'
+                    shutil.copyfile(source, copy)
+                    for suffix in ('-wal', '-journal'):
+                        sidecar = Path(str(source) + suffix)
+                        if sidecar.exists():
+                            shutil.copyfile(sidecar, str(copy) + suffix)
+                    ready = Path(stage) / 'checked.sqlite'
+                    with contextlib.closing(sqlite3.connect(copy)) as old:
+                        with contextlib.closing(sqlite3.connect(ready)) as new:
+                            old.backup(new)
+                            if new.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
+                                raise RuntimeError('Checkpoint database did not pass SQLite validation')
+                    os.replace(ready, target)
+            PYSQL
+        volumeMounts:
+          - name: checkpoints
+            mountPath: /checkpoints
+          - name: patched-module
+            mountPath: /patched
+          - name: appdata
+            mountPath: /app-data-root
+        imagePullPolicy: IfNotPresent
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+      containers:
+      - name: opennotebook
+        image: "docker.io/lfnovo/open_notebook:1.14.0"
+        command:
+          - sh
+          - '-c'
+          - |
 
             exec /app/scripts/docker-entrypoint.sh /usr/bin/supervisord -c /etc/supervisor/conf.d/supervisord.conf
         env:
+        - name: UV_CACHE_DIR
+          value: /tmp/open-notebook-uv
         - name: FRONTEND_BIND_HOST
           value: '0.0.0.0'
         - name: ESPERANTO_STT_TIMEOUT
@@ -244,21 +236,36 @@ spec:
             cpu: 100m
             memory: 256Mi
         volumeMounts:
+        - mountPath: /app/open_notebook/graphs/source.py
+          name: patched-module
+          subPath: source.py
+          readOnly: true
         - mountPath: /app/data
           name: appdata
+        # 1.0.17 creates these as root after its last recursive ownership change.
+        # Declare each directory for non-recursive userspace preparation.
+        - mountPath: /app/data/uploads
+          name: appdata
+          subPath: uploads
+        - mountPath: /app/data/podcasts
+          name: appdata
+          subPath: podcasts
+        - mountPath: /app/data/podcasts/episodes
+          name: appdata
+          subPath: podcasts/episodes
+        - mountPath: /app/data/sqlite-db
+          name: checkpoints
       volumes:
+      - name: patched-module
+        emptyDir: {}
+      - name: checkpoints
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/checkpoints'
+          type: DirectoryOrCreate
       - hostPath:
           path: '{{ .Values.userspace.appData }}/data'
           type: DirectoryOrCreate
         name: appdata
-      - hostPath:
-          path: '{{ .Values.userspace.appData }}/uploads'
-          type: DirectoryOrCreate
-        name: legacy-uploads
-      - hostPath:
-          path: '{{ .Values.userspace.appData }}/config'
-          type: DirectoryOrCreate
-        name: legacy-config
 ---
 apiVersion: v1
 kind: Service
