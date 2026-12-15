@@ -25,60 +25,50 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
       initContainers:
-      - name: migrate-appcache-to-appdata
-        image: "docker.io/beclab/busybox:1.37"
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
-        command: ["sh", "-c"]
-        args:
-          - |
-            set -e
-            SOURCE=/old-data
-            DEST=/new-data
-            MARKER="${DEST}/.migration_from_appcache_done"
-
-            if [ -f "$MARKER" ]; then
-              echo "[migrate] marker present, skip."
-              exit 0
-            fi
-
-            if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-              echo "[migrate] appData already has data, skip."
-              echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              exit 0
-            fi
-
-            if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-              echo "[migrate] copying appCache/pds -> appData/pds..."
-              cp -a "$SOURCE"/. "$DEST"/
-              echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              echo "[migrate] done; legacy appCache left intact for rollback."
-            else
-              echo "[migrate] no legacy data, fresh install."
-              echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-            fi
-        volumeMounts:
-          - name: pdsdata-legacy
-            mountPath: /old-data
-            readOnly: true
-          - name: pdsdata
-            mountPath: /new-data
-      - name: init-permissions
+      - name: create-data-directories
         image: "docker.io/beclab/aboveos-busybox:1.37.0"
         imagePullPolicy: IfNotPresent
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         command:
           - sh
           - '-c'
           - |
             set -e
-            mkdir -p /app-data-root /app-data-root/blocks
-            chown 1000:1000 /app-data-root /app-data-root/blocks
+            cd /app-data-root
+            # A failed first boot may leave only the empty directory created below.
+            # Never ignore a marker, a symlink, hidden files or legacy data.
+            current=$(find . -mindepth 1 -maxdepth 1 -print)
+            if [ "$current" = "./blocks" ] && [ ! -L blocks ] && [ -d blocks ] && [ -w blocks ] && [ -x blocks ]; then
+              current=$(find ./blocks -mindepth 1 -maxdepth 1 -print)
+            fi
+            if [ -z "$current" ]; then
+              legacy=$(find /legacy-cache -mindepth 1 -maxdepth 1 -print)
+              if [ -n "$legacy" ]; then
+                echo "Legacy PDS data found without an active database. Keep both directories and ask an administrator to recover the original data." >&2
+                exit 1
+              fi
+            else
+              for db in account.sqlite sequencer.sqlite; do
+                if [ -L "$db" ] || [ ! -f "$db" ] || [ ! -s "$db" ] || [ ! -r "$db" ] || [ ! -w "$db" ] || [ "$(head -c 15 "$db")" != "SQLite format 3" ]; then
+                  echo "PDS data check failed for $db. Keep appData and legacy appCache intact. Ask an administrator to restore the original PDS databases and permissions before restarting." >&2
+                  exit 1
+                fi
+              done
+              echo "PDS existing databases checked"
+            fi
+            mkdir -p blocks
         volumeMounts:
           - name: pdsdata
             mountPath: /app-data-root
+          - name: legacy-cache
+            mountPath: /legacy-cache
+            readOnly: true
         terminationMessagePath: /dev/termination-log
         terminationMessagePolicy: File
       containers:
@@ -169,7 +159,7 @@ spec:
       - hostPath:
           path: '{{ .Values.userspace.appCache }}/pds'
           type: DirectoryOrCreate
-        name: pdsdata-legacy
+        name: legacy-cache
 ---
 apiVersion: v1
 kind: Service
