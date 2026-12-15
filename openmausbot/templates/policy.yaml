@@ -46,7 +46,124 @@ data:
       if (!label) request.headers.delete("authorization");
       return send(request, {redirect: "error"});
     };
+    await import("./lease.mjs");
     await import("/app/dist-server/index.js");
+  lease.mjs: |
+    import {lstatSync,readFileSync,readlinkSync,renameSync} from "node:fs";
+    import {hostname} from "node:os";
+    import {DatabaseSync} from "node:sqlite";
+
+    // Keep one exclusive SQLite connection for the entire server lifetime.
+    // The kernel releases its lock even after SIGKILL. No subprocess is needed.
+    const dir = "/data/.openmausbot";
+    function refuse(reason) {
+      throw Error("OpenMausBot startup stopped. Lease left intact. " + reason +
+        " Check the owner before retrying. See the Market recovery notes.");
+    }
+    function checked(step, action) {
+      try { return action(); }
+      catch (err) {
+        // Include extended SQLite BUSY/LOCKED codes without logging lease contents.
+        const code = err.errcode & 255;
+        if (code === 5 || code === 6) refuse(step + " is busy. Another process may be using this workspace.");
+        refuse(step + " failed (" + (err.code || err.name) + ").");
+      }
+    }
+    const {guard, previous} = checked("Workspace guard", () => {
+      const guard = new DatabaseSync(dir + "/.olares-owner.sqlite");
+      guard.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE");
+      guard.exec("CREATE TABLE IF NOT EXISTS owner (id INTEGER PRIMARY KEY, identity TEXT NOT NULL)");
+      return {guard, previous: guard.prepare("SELECT identity FROM owner WHERE id=1").get()};
+    });
+
+    // Match the process fields recorded by upstream, including the PID namespace
+    // and start ticks. Never infer death from a changed pod name or lease age.
+    const stat = readFileSync("/proc/self/stat", "utf8");
+    const identity = {
+      pid: process.pid, host: hostname(),
+      boot: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+      ns: /^pid:\[(\d+)\]$/.exec(readlinkSync("/proc/self/ns/pid"))?.[1],
+      start: Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19])
+    };
+    if (!identity.boot || !identity.ns || !Number.isSafeInteger(identity.start)) {
+      throw Error("Cannot verify OpenMausBot process identity");
+    }
+    const path = dir + "/openmausbot-server.lease";
+    // 0.0.8 predates the guard. Only consider a previous pod of this
+    // single-replica Recreate deployment on the same boot of the local host.
+    function archiveLegacy(lease, raw) {
+      // Kubernetes SafeEncodeString maps decimal uint32 digits to 456789bcdf.
+      const pod = /^([a-z0-9-]+)-([456789bcdf]{1,10})-[bcdfghjklmnpqrstvwxz2456789]{5}$/;
+      function deploymentOf(host) {
+        const match = typeof host === "string" && pod.exec(host);
+        if (!match) refuse("Invalid Deployment pod name.");
+        const digits = [...match[2]].map(c => "456789bcdf".indexOf(c)).join("");
+        if (String(Number(digits)) !== digits || Number(digits) > 4294967295) refuse("Invalid ReplicaSet hash.");
+        return match[1];
+      }
+      if (!{{ .Release.IsUpgrade | toJson }}) refuse("Legacy recovery requires an in-place upgrade.");
+      if (identity.pid !== 1 || lease.pid !== 1) refuse("Unexpected server PID.");
+      if (lease.host === identity.host) refuse("Lease belongs to this pod.");
+      if (deploymentOf(lease.host) !== deploymentOf(identity.host)) refuse("Deployment mismatch.");
+      if (lease.boot !== identity.boot) refuse("Boot ID mismatch after a reboot or node change.");
+      if (typeof lease.ns !== "string" || !/^[1-9][0-9]{0,19}$/.test(lease.ns)) refuse("Invalid PID namespace.");
+      if (!Number.isSafeInteger(lease.start) || lease.start <= 0 || lease.start >= identity.start)
+        refuse("Invalid or non-earlier process start time.");
+      if (!Number.isSafeInteger(lease.createdAt) || lease.createdAt <= 0) refuse("Invalid lease creation time.");
+      if (typeof lease.token !== "string" || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(lease.token))
+        refuse("Invalid lease token.");
+
+      // The legacy server publishes its listener after opening messages.db.
+      // A live WAL connection prevents SQLite's exclusive locking mode.
+      const listener = dir + "/listen-url.json";
+      const dbPath = dir + "/messages.db";
+      function inspect(file, label) {
+        const info = checked(label, () => lstatSync(file));
+        if (!info.isFile() || info.uid !== process.getuid()) refuse(label + " has unexpected type or owner.");
+        return info;
+      }
+      const record = inspect(path, "Lease file");
+      const published = inspect(listener, "Listener file");
+      inspect(dbPath, "Message database");
+      if (published.mtimeMs < lease.createdAt) refuse("Listener predates the lease.");
+      const info = checked("Listener record", () => JSON.parse(readFileSync(listener, "utf8")));
+      if (info?.pid !== lease.pid) refuse("Listener PID mismatch.");
+      const probe = checked("Message database", () => new DatabaseSync(dbPath));
+      try {
+        const mode = checked("Message database lock", () => {
+          probe.exec("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE");
+          return probe.prepare("PRAGMA journal_mode").get().journal_mode;
+        });
+        if (mode !== "wal") refuse("Expected WAL journal mode.");
+        if (inspect(path, "Lease file").ino !== record.ino ||
+            checked("Lease recheck", () => readFileSync(path, "utf8")) !== raw)
+          refuse("Lease changed during verification.");
+        checked("Legacy lease archive", () => renameSync(path, dir + "/.olares-legacy-" + lease.token + ".lease"));
+        console.info("Archived verified legacy OpenMausBot lease");
+      } finally {
+        probe.close();
+      }
+    }
+    const raw = checked("Lease read", () => {
+      try { return readFileSync(path, "utf8"); }
+      catch (err) { if (err.code !== "ENOENT") throw err; }
+    });
+    if (raw !== undefined) {
+      const lease = checked("Lease JSON", () => JSON.parse(raw));
+      if (lease?.version !== 1 || !lease.token) refuse("Invalid lease version or missing token.");
+      if (previous) {
+        const prior = checked("Guard identity", () => JSON.parse(previous.identity));
+        if (!prior || !Object.keys(identity).every(key => prior[key] != null && prior[key] === lease[key]))
+          refuse("Lease does not match the recorded owner.");
+        checked("Lease archive", () => renameSync(path, dir + "/.olares-last-stale.lease"));
+        console.info("Recovered the previous OpenMausBot server lease");
+      } else {
+        archiveLegacy(lease, raw);
+      }
+    }
+    guard.prepare("INSERT OR REPLACE INTO owner VALUES (1, ?)").run(JSON.stringify(identity));
+    guard.exec("COMMIT");
+    globalThis[Symbol.for("olares.openmausbot.guard")] = guard;
   config.json: |
     {
       "features": {"browser": false, "sharedComputers": false},
