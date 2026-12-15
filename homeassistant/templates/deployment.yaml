@@ -15,7 +15,7 @@ spec:
   template:
     metadata:
       annotations:
-        # Re-run init containers on Chart-only HTTP bootstrap fixes too.
+        # Recreate the Pod on Chart-only HTTP bootstrap fixes too.
         homeassistant.olares.io/bootstrap-version: {{ .Chart.Version | quote }}
       labels:
         app: homeassistant
@@ -29,7 +29,7 @@ spec:
                   - key: node-role.kubernetes.io/control-plane
                     operator: Exists
       initContainers:
-        - name: init-chmod-data
+        - name: prepare-config
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
             - sh
@@ -40,20 +40,19 @@ spec:
 
               # Empty/invalid .HA_VERSION crashes Core (AwesomeVersionCompareException).
               if [ -f "${DEST}/.HA_VERSION" ]; then
-                ver="$(tr -d '[:space:]' < "${DEST}/.HA_VERSION" 2>/dev/null || true)"
+                ver="$(tr -d '[:space:]' < "${DEST}/.HA_VERSION" 2>/dev/null)" || { echo "[init] cannot read .HA_VERSION, file preserved" >&2; exit 1; }
                 if [ -z "${ver}" ]; then
                   echo "[init] removing empty .HA_VERSION"
                   rm -f "${DEST}/.HA_VERSION"
                 fi
               fi
 
-              cp /config/configuration.yaml "${DEST}/configuration.yaml"
+              [ -f "${DEST}/configuration.yaml" ] || cp /config/configuration.yaml "${DEST}/configuration.yaml"
               mkdir -p "${DEST}/themes"
               [ -f "${DEST}/automations.yaml" ] || echo "[]" > "${DEST}/automations.yaml"
               for f in scripts.yaml scenes.yaml; do
                 [ -f "${DEST}/$f" ] || touch "${DEST}/$f"
               done
-              chown -R 1000:1000 "${DEST}"
           resources: {}
           volumeMounts:
             - name: config
@@ -64,30 +63,29 @@ spec:
           terminationMessagePolicy: File
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
-        - name: init-http-config
-          image: "beclab/homeassistant-home-assistant:2026.10.0"
-          command:
-            - python3
-            - /bootstrap/http-bootstrap.py
-          resources: {}
-          volumeMounts:
-            - name: config
-              mountPath: /bootstrap
-            - name: homeassistant-config
-              mountPath: /homeassistant-config
-          terminationMessagePath: /dev/termination-log
-          terminationMessagePolicy: File
-          imagePullPolicy: IfNotPresent
-          securityContext:
             runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       containers:
         - name: homeassistant
-          image: "beclab/homeassistant-home-assistant:2026.10.0"
-          {{- if eq (toString .Values.olaresEnv.USB_PASSTHROUGH) "true" }}
+          image: "beclab/home-assistant-home-assistant:2026.12.2"
+          # Run the trusted ConfigMap script with Core's existing identity before s6.
+          # Verify the upstream /init entrypoint again on every Core image update.
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              python3 -I /bootstrap/http-bootstrap.py
+              exec /init
           securityContext:
+            # Core created the existing private auth store as UID 0 (0600).
+            runAsUser: 0
+            runAsGroup: 0
+            {{- if eq (toString .Values.olaresEnv.USB_PASSTHROUGH) "true" }}
             privileged: true
-          {{- end }}
+            {{- end }}
           resources:
             requests:
               cpu: 500m
@@ -125,6 +123,9 @@ spec:
             successThreshold: 1
             failureThreshold: 3
           volumeMounts:
+            - mountPath: /bootstrap
+              name: config
+              readOnly: true
             - mountPath: /config
               name: homeassistant-config
             - mountPath: /etc/localtime
@@ -135,6 +136,13 @@ spec:
               name: usb-device
             {{- end }}
         - name: nginx
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/beclab/aboveos-nginx:1.27.0"
           volumeMounts:
             - name: nginx-config

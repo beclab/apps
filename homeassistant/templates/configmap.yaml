@@ -20,16 +20,19 @@ data:
     from __future__ import annotations
 
     from datetime import UTC, datetime
+    import ctypes
+    import errno
+    from ipaddress import ip_network
     import json
     import os
     from pathlib import Path
-    import tempfile
-    import shutil
+    import secrets
+    import stat
 
 
     HTTP_STORE = Path(
         os.environ.get(
-            "HOMEASSISTANT_HTTP_STORE", "/homeassistant-config/.storage/http"
+            "HOMEASSISTANT_HTTP_STORE", "/config/.storage/http"
         )
     )
     TRUSTED_PROXIES = [
@@ -54,7 +57,8 @@ data:
             "cors_allowed_origins": ["https://cast.home-assistant.io"],
             "login_attempts_threshold": -1,
             "ip_ban_enabled": False,
-            "ssl_profile": "modern",
+            "ssl_profile": "intermediate_v6",
+            "ssl_peer_certificate_remote": False,
             "use_x_frame_options": False,
             "created_at": datetime.now(UTC).isoformat(),
             "error": None,
@@ -62,46 +66,96 @@ data:
         }
 
 
-    def write_store(payload: dict) -> None:
-        """Atomically persist the HTTP store with Home Assistant permissions."""
-        HTTP_STORE.parent.mkdir(parents=True, exist_ok=True)
-        fd, temporary_name = tempfile.mkstemp(
-            dir=HTTP_STORE.parent, prefix=".http.", text=True
-        )
+    BACKUP = "http.before-stable-repair"
+
+
+    def publish(directory: int, name: str, content: bytes, *, replace: bool) -> None:
+        """Publish a complete private file relative to the pinned storage directory."""
+        tmp = ".http." + secrets.token_hex(16)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        moved = False
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as temporary:
-                json.dump(payload, temporary, indent=2)
-                temporary.write("\n")
-                temporary.flush()
-                os.fsync(temporary.fileno())
-            os.chmod(temporary_name, 0o600)
-            os.replace(temporary_name, HTTP_STORE)
+            with os.fdopen(fd, "wb") as target:
+                target.write(content)
+                target.flush()
+                os.fsync(target.fileno())
+                if not os.path.samestat(os.fstat(fd), os.stat(tmp, dir_fd=directory, follow_symlinks=False)):
+                    raise SystemExit("[http-bootstrap] temporary file changed during write")
+                if replace:
+                    os.replace(tmp, name, src_dir_fd=directory, dst_dir_fd=directory)
+                    moved = True
+                else:
+                    # Linux RENAME_NOREPLACE publishes a single name atomically.
+                    # A crash cannot leave two links to the same private file.
+                    try:
+                        rename = ctypes.CDLL(None, use_errno=True).renameat2
+                    except AttributeError as error:
+                        raise SystemExit("[http-bootstrap] libc lacks renameat2. Cannot safely create "
+                                         f"{name} without overwriting an existing file.") from error
+                    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                                       ctypes.c_char_p, ctypes.c_uint)
+                    if rename(directory, os.fsencode(tmp), directory, os.fsencode(name), 1):
+                        err = ctypes.get_errno()
+                        if err in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                            raise SystemExit(f"[http-bootstrap] Cannot create {name}. Kernel or filesystem "
+                                             "does not support renameat2 with RENAME_NOREPLACE.")
+                        raise OSError(err, os.strerror(err), name)
+                    moved = True
+            os.fsync(directory)
         finally:
-            if os.path.exists(temporary_name):
-                os.unlink(temporary_name)
+            if not moved:
+                os.unlink(tmp, dir_fd=directory)
 
 
-    def load_store() -> dict:
-        """Read a supported store; never overwrite malformed input."""
+    def load_store(raw: bytes) -> dict | None:
+        """Only migrate known formats. Core decides whether newer ones are readable."""
         try:
-            payload = json.loads(HTTP_STORE.read_text(encoding="utf-8"))
-            if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
-                raise TypeError("HTTP store and data must be objects")
-            if payload.get("key") != "http" or payload.get("version") not in (1, 2):
-                raise ValueError("unsupported HTTP store key or version")
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict) or payload.get("key") != "http":
+                raise ValueError("expected an HTTP store")
+            version = payload.get("version")
+            if type(version) is not int or version < 1:
+                raise ValueError("invalid HTTP storage version")
+            minor = payload.get("minor_version", 1)
+            if type(minor) is not int or minor < 0:
+                raise ValueError("invalid HTTP storage minor version")
+            if version > 3 or (version in (2, 3) and minor > 2):
+                print(f"[http-bootstrap] WARNING: HTTP store v{version}.{minor} is not managed by this bootstrap. "
+                      "Skipping repair and leaving compatibility checks to Core.")
+                return None
+            if not isinstance(payload.get("data"), dict):
+                raise ValueError("expected an HTTP data object")
             stable = payload["data"].get("stable")
             if stable is not None and not isinstance(stable, dict):
-                raise TypeError("stable HTTP configuration must be an object")
+                raise ValueError("expected a stable HTTP configuration object")
             return payload
-        except (OSError, json.JSONDecodeError, TypeError, ValueError) as error:
-            raise SystemExit(
-                f"[http-bootstrap] refusing to modify invalid HTTP store: {error}"
-            ) from error
+        except ValueError as error:
+            raise SystemExit(f"[http-bootstrap] invalid {HTTP_STORE}: {error}. "
+                             "Original preserved. Restore a known-good HTTP file before restarting.") from error
+
+
+    def recovery_proxies(payload: dict) -> list[str]:
+        """Merge active proxy networks only. Never grant trust from a trial."""
+        data = payload["data"]
+        active = data if payload["version"] == 1 else data.get("stable")
+        proxies = {ip_network(net): net for net in TRUSTED_PROXIES}
+        if isinstance(active, dict) and active.get("use_x_forwarded_for") is True:
+            entries = active.get("trusted_proxies")
+            if isinstance(entries, list):
+                for entry in entries:
+                    if not isinstance(entry, str):
+                        continue
+                    try:
+                        network = ip_network(entry, strict=True)
+                    except ValueError:
+                        continue
+                    proxies.setdefault(network, entry)
+        return list(proxies.values())
 
 
     def recover_stable(payload: dict) -> dict:
         """Validate legacy settings, then restore the chart's HTTP transport."""
-        from homeassistant.components.http.config import HTTP_STORAGE_SCHEMA
+        proxies = recovery_proxies(payload)
 
         data = payload["data"]
         candidate = data.get("pending")
@@ -110,76 +164,113 @@ data:
         recovered = desired_stable()
         if candidate is not None:
             try:
+                from homeassistant.components.http.config import HTTP_STORAGE_SCHEMA
+
                 settings = {key: value for key, value in candidate.items()
                             if key not in ("created_at", "error", "error_message")}
+                # Discard trial listener and TLS settings before validation.
+                for key in ("server_host", "ssl_certificate", "ssl_key", "ssl_peer_certificate"):
+                    settings.pop(key, None)
+                settings.update(server_port=8123, use_x_forwarded_for=True,
+                                ssl_peer_certificate_remote=False, trusted_proxies=proxies)
+                if payload["version"] < 3:
+                    from homeassistant.components.http.config import _migrate_ssl_profile
+
+                    _migrate_ssl_profile(settings)
                 recovered.update(HTTP_STORAGE_SCHEMA(settings))
+            except ImportError:
+                print("[http-bootstrap] WARNING: HTTP migration helper unavailable. "
+                      "Using Olares defaults with previously active proxies.")
+                recovered = desired_stable()
             except Exception as error:
                 print(f"[http-bootstrap] unusable recovery candidate: {error}")
                 recovered = desired_stable()
         # nginx connects to HTTP on port 8123; preserve other validated settings.
         recovered.update(server_port=8123, use_x_forwarded_for=True)
-        recovered["trusted_proxies"] = list(dict.fromkeys(
-            recovered.get("trusted_proxies", []) + TRUSTED_PROXIES
-        ))
+        recovered["trusted_proxies"] = proxies
+        recovered["ssl_peer_certificate_remote"] = False
         for key in ("server_host", "ssl_certificate", "ssl_key", "ssl_peer_certificate"):
             recovered.pop(key, None)
         return recovered
 
 
-    def backup_store() -> None:
-        """Preserve the exact original bytes once before repairing stable."""
-        backup = HTTP_STORE.with_name("http.before-stable-repair")
-        if backup.exists():
+    def backup_store(directory: int, raw: bytes) -> None:
+        """Preserve the first repair input without reopening the user-controlled path."""
+        try:
+            info = os.stat(BACKUP, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            publish(directory, BACKUP, raw, replace=False)
             return
-        with HTTP_STORE.open("rb") as source, backup.open("xb") as target:
-            os.chmod(backup, 0o600)
-            shutil.copyfileobj(source, target)
-            target.flush()
-            os.fsync(target.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+            raise SystemExit("[http-bootstrap] refusing empty or unsafe HTTP backup path")
 
 
-    def save_stable(payload: dict, stable: dict) -> None:
+    def set_stable(payload: dict, stable: dict) -> None:
         """Persist a successful stable configuration without a pending trial."""
         stable = dict(stable, created_at=datetime.now(UTC).isoformat(),
                       error=None, error_message=None)
-        payload.update(version=2, minor_version=2)
+        payload.update(version=3, minor_version=2)
         payload["data"] = {"stable": stable, "pending": None, "yaml_migration_done": True}
-        write_store(payload)
 
 
-    def promote_failed_trial(payload: dict) -> bool:
-        """Promote only the legacy failed reverse-proxy migration."""
-        data = payload["data"]
+    def failed_proxy_trial(data: dict) -> bool:
+        """Recover only the old proxy migration, never a normal rejected UI trial."""
         stable, pending = data["stable"], data.get("pending")
-        if stable.get("use_x_forwarded_for") and stable.get("trusted_proxies"):
-            return False
-        if not (isinstance(pending, dict) and pending.get("error") == "not_promoted"
-                and pending.get("use_x_forwarded_for") and pending.get("trusted_proxies")):
-            return False
-        repaired = dict(pending, created_at=datetime.now(UTC).isoformat(),
-                        error=None, error_message=None)
-        data.update(stable=repaired, pending=None, yaml_migration_done=True)
-        write_store(payload)
-        return True
+        return bool(not (stable.get("use_x_forwarded_for") and stable.get("trusted_proxies"))
+                    and isinstance(pending, dict) and pending.get("error") == "not_promoted"
+                    and pending.get("use_x_forwarded_for") and pending.get("trusted_proxies"))
 
 
-    def main() -> None:
-        """Initialize, recover missing stable, or retain existing settings."""
-        if not HTTP_STORE.exists():
-            save_stable({"key": "http"}, desired_stable())
+    def bootstrap(directory: int) -> None:
+        name = HTTP_STORE.name
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except FileNotFoundError:
+            payload = {"key": "http"}
+            set_stable(payload, desired_stable())
+            publish(directory, name, json.dumps(payload, indent=2).encode(), replace=False)
             print("[http-bootstrap] initialized stable reverse-proxy configuration")
             return
 
-        payload = load_store()
-        if payload["data"].get("stable") is None:
-            recovered = recover_stable(payload)
-            backup_store()
-            save_stable(payload, recovered)
-            print("[http-bootstrap] recovered missing stable HTTP configuration")
-        elif promote_failed_trial(payload):
-            print("[http-bootstrap] promoted failed proxy migration to stable")
-        else:
-            print("[http-bootstrap] existing HTTP configuration left unchanged")
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise SystemExit(f"[http-bootstrap] expected a single regular file at {HTTP_STORE}")
+            with os.fdopen(fd, "rb", closefd=False) as source:
+                raw = source.read()
+            payload = load_store(raw)
+            if payload is None:
+                return
+            if payload["data"].get("stable") is None:
+                set_stable(payload, recover_stable(payload))
+                action = "recovered missing stable HTTP configuration"
+            elif failed_proxy_trial(payload["data"]):
+                set_stable(payload, recover_stable(payload))
+                action = "recovered failed proxy migration with the Olares listener"
+            else:
+                print("[http-bootstrap] existing HTTP configuration left unchanged")
+                return
+            backup_store(directory, raw)
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not os.path.samestat(info, current) or info.st_ctime_ns != current.st_ctime_ns:
+                raise SystemExit("[http-bootstrap] HTTP store changed during repair. Retry startup.")
+            publish(directory, name, json.dumps(payload, indent=2).encode(), replace=True)
+            print("[http-bootstrap]", action)
+        finally:
+            os.close(fd)
+
+
+    def main() -> None:
+        try:
+            HTTP_STORE.parent.mkdir(exist_ok=True)
+            directory = os.open(HTTP_STORE.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                bootstrap(directory)
+            finally:
+                os.close(directory)
+        except OSError as error:
+            raise SystemExit(f"[http-bootstrap] cannot safely access {HTTP_STORE}: {error}. "
+                             "Check for links, permissions and free space before restarting.") from error
 
 
     if __name__ == "__main__":
