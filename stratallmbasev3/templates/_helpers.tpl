@@ -77,6 +77,12 @@
       (list "nvidia/Qwen3.8-Flash-Next-FP4-Local" `.*` "nvfp4" "NVFP4-QAD")
       (list "unsloth/Qwen3.6-35B-A3B-MTP-GGUF" `^(?:.*/)?Qwen3\.6-35B-A3B-((?:UD-)?Q[0-9]_[A-Z0-9_]+)\.gguf$` "qwen36")
       (list "ornith-ai/Ornith-1.5-35B-A3B-GGUF" `^(?:.*/)?Ornith-1\.5-35B-(Q[0-9]_[A-Z0-9_]+)\.gguf$` "ornith")
+      (list "strata-engine/Qwen4-35B-A3B-Strata" `^Qwen4-35B-A3B-(?:(Compact|Balanced)(?:-v3)?|(Ultra))\.strata$` "qwen4-35b-a3b")
+      (list "unsloth/Qwen4-35B-A3B-GGUF" `^(?:(UD-[A-Z0-9_]+)/\*|(?:.*/)?Qwen4-35B-A3B-(UD-[A-Z0-9_]+)-(?:00001|\*)-of-00002\.gguf)$` "qwen4-35b-a3b")
+      (list "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF" `^Qwen4-35B-A3B-(GSQ-RCO-[A-Z0-9_]+)-(?:00001|\*)-of-00002\.gguf$` "qwen4-35b-a3b")
+      (list "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF" `^Qwen4-35B-A3B-(GSQ-RCO-[A-Z0-9_]+-abliterated)-(?:00001|\*)-of-00002\.gguf$` "qwen4-35b-a3b")
+      (list "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF" `^Swift-Qwen4-35B-A3B-(GSQ-RCO-[A-Z0-9_]+)-(?:00001|\*)-of-00002\.gguf$` "qwen4-35b-a3b")
+      (list "strata-engine/Ling-3.2-Air-Strata" `^Ling-3\.2-Air-(SQ-96)\.strata(?:\.part-(?:aa|ab|\*)|\*)?$` "ling-3.2-air")
       (list "strata-engine/Hy4-Flash-Strata" `^(?:.*/)?Hy4-Flash-(SQ-[0-9]+)\.strata$` "hy4-flash")
       (list "strata-engine/Inkling-2-Mini-Strata" `^(?:.*/)?Inkling-2-Mini-(SQ-[0-9]+)\.strata$` "inkling-2-mini")
       (list "strata-engine/Inkling-2-Mini-Strata" `^(?:.*/)?Inkling-2-Mini-SQv2-20\.strata$` "inkling-2-mini" "SQ-20")
@@ -105,6 +111,9 @@
 {{- $build = index $rule 3 -}}
 {{- else -}}
 {{- $build = regexReplaceAll (index $rule 1) $file "${1}${2}" -}}
+{{- end -}}
+{{- if eq $repo "ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF" -}}
+{{- $build = printf "UkisAI-%s" $build -}}
 {{- end -}}
 {{- /* setup.py's UD-IQ4_XS-v31 is the four-shard UD-IQ4_XS at the v3.1 revision. */ -}}
 {{- if and (eq (index $rule 2) "unsloth") (eq $build "UD-IQ4_XS") (or (contains "-of-00004" $file) (eq $rev "d96201194f103c906994f283f504209dc8d2a10c")) -}}
@@ -160,6 +169,11 @@
       "unsloth" (list "UD-IQ4_XS" "UD-Q4_K_XL" "UD-Q5_K_XL" "UD-Q6_K_XL" "Q8_0" "UD-IQ1_M" "UD-Q2_0" "UD-IQ2_XS" "UD-Q2_K_XL" "UD-IQ3_XXS" "UD-Q3_K_XL" "UD-IQ4_XS-v31")
       "gyro" (list "Gyro-S" "Gyro-M")
       "nvfp4" (list "NVFP4" "NVFP4-NVIDIA" "NVFP4-QAD")
+      "qwen4-35b-a3b" (list "Compact" "Balanced" "Ultra"
+          "UD-Q4_K_XL" "UD-Q4_K_M" "UD-IQ4_XS" "UD-IQ3_XXS" "UD-Q5_K_XL" "UD-Q6_K_XL" "UD-Q8_K_XL" "GSQ-RCO-IQ2_S" "GSQ-RCO-IQ3_XXS" "GSQ-RCO-IQ3_S"
+          "GSQ-RCO-IQ2_S-abliterated" "GSQ-RCO-IQ3_XXS-abliterated"
+          "UkisAI-GSQ-RCO-IQ2_S" "UkisAI-GSQ-RCO-IQ3_XXS" "UkisAI-GSQ-RCO-IQ3_S")
+      "ling-3.2-air" (list "SQ-96")
       "qwen36" (list "UD-Q4_K_XL" "UD-Q6_K_XL" "Q8_0")
       "ornith" (list "Q4_K_M" "Q5_K_M" "Q6_K" "Q8_0")
       "hy4-flash" (list "SQ-64" "SQ-96" "SQ-128")
