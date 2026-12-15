@@ -415,27 +415,148 @@ data:
       failure_threshold: 5
       recovery_timeout_sec: 60
 
+  migrate_legacy_config.py: |
+    """Keep the legacy chart defaults. This changes configuration, not SQLite history."""
+    import hashlib
+    import os
+    from copy import deepcopy
+    from pathlib import Path
+    import sys
+    import tempfile
+
+    import yaml
+    from migrate_sandbox_to_aio import main as configure_sandbox
+
+
+    def invalid(reason):
+        raise SystemExit(f"Invalid config.yaml: {reason}. Fix the file and restart. Original not replaced.")
+
+
+    class ConfigLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            seen = set()
+            for key, _ in node.value:
+                if isinstance(key, yaml.ScalarNode):
+                    if key.value in seen:
+                        invalid(f"duplicate key at line {key.start_mark.line + 1}")
+                    seen.add(key.value)
+            return super().construct_mapping(node, deep=deep)
+
+
+    def load(raw):
+        try:
+            cfg = yaml.load(raw, Loader=ConfigLoader)
+        except (yaml.YAMLError, UnicodeError, ValueError, OverflowError, RecursionError) as exc:
+            mark = getattr(exc, "problem_mark", None)
+            invalid("malformed YAML" + (f" at line {mark.line + 1}" if mark else ""))
+        if not isinstance(cfg, dict) or not cfg:
+            invalid("expected a non-empty mapping")
+        version = cfg.get("config_version", 0)
+        if type(version) is not int or version < 0:
+            invalid("config_version must be a non-negative integer")
+        if version > 31:
+            return cfg
+        for key in ("database", "checkpointer", "uploads", "token_usage", "run_events",
+                    "circuit_breaker", "sandbox"):
+            if key in cfg and not isinstance(cfg[key], dict):
+                invalid(f"{key} must be a mapping")
+        if "database" in cfg and cfg["database"].get("backend") not in ("sqlite", "postgres"):
+            invalid("database.backend must be sqlite or postgres")
+        for section in (cfg, cfg.get("database", {})):
+            for key in ("postgres_url", "checkpointer_postgres_url"):
+                if key in section and not isinstance(section[key], str):
+                    invalid(f"{key} must be a string")
+        return cfg
+
+
+    def write_private(path, content):
+        with path.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
+    def backup(path, original, tmp):
+        # Publish a complete snapshot without overwriting a prior migration backup.
+        target = path.with_name("config.yaml.bak-" + hashlib.sha256(original).hexdigest())
+        staged = tmp / "original"
+        write_private(staged, original)
+        try:
+            os.link(staged, target)
+        except FileExistsError:
+            pass
+        if (target.is_symlink() or not target.is_file() or target.stat().st_uid != os.getuid()
+                or target.stat().st_mode & 0o777 != 0o600 or target.read_bytes() != original):
+            raise SystemExit("Unsafe or inconsistent config.yaml backup. Original not replaced.")
+        print(f"Verified backup at {target}")
+
+
+    def migrate(path):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            invalid("expected a regular file")
+        fresh = not path.exists()
+        original = (Path(__file__).with_name("config.yaml") if fresh else path).read_bytes()
+        previous = load(original)
+        if previous.get("config_version", 0) > 31:
+            print("Skipping migration of a newer config version")
+            return
+        cfg = deepcopy(previous)
+        db = cfg.get("database", {})
+        if db.get("backend") in (None, "sqlite"):
+            cfg["database"] = {"backend": "postgres", "postgres_url": "$DATABASE_URL"}
+        cfg.pop("checkpointer", None)
+        cfg.pop("checkpointer_postgres_url", None)
+        cfg["database"].pop("checkpointer_postgres_url", None)
+        cfg["config_version"] = 31
+        cfg.setdefault("log_level", "info")
+        cfg.setdefault("token_usage", {"enabled": True})
+        cfg.setdefault("uploads", {
+            "max_files": "$UPLOADS_MAX_FILES",
+            "max_file_size": "$UPLOADS_MAX_FILE_SIZE",
+            "max_total_size": "$UPLOADS_MAX_TOTAL_SIZE",
+            "auto_convert_documents": False,
+            "pdf_converter": "auto",
+        })
+        cfg.setdefault("run_events", {"backend": "db", "max_trace_content": 10240})
+        cfg.setdefault("circuit_breaker", {"failure_threshold": 5, "recovery_timeout_sec": 60})
+        content = original
+        if cfg != previous:
+            content = yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True, width=4096).encode()
+            if load(content) != cfg:
+                invalid("could not verify the migrated settings")
+        # Stage both migrations. Never overwrite the original on validation or backup failure.
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            staged = Path(tmp) / "config.yaml"
+            write_private(staged, content)
+            if configure_sandbox(str(staged)):
+                invalid("could not configure the sandbox")
+            updated = staged.read_bytes()
+            if not fresh and updated == original:
+                return
+            load(updated)
+            if not fresh:
+                backup(path, original, Path(tmp))
+                if path.is_symlink() or path.read_bytes() != original:
+                    raise SystemExit("config.yaml changed during migration. Retry with the latest file.")
+            os.replace(staged, path)
+        print("Installed initial configuration" if fresh else "Updated config.yaml")
+
+
+    if __name__ == "__main__":
+        try:
+            migrate(Path(sys.argv[1]))
+        except OSError as exc:
+            raise SystemExit(f"Cannot prepare config.yaml or its backup: {exc.strerror}. Check space and permissions.") from None
+        except (yaml.YAMLError, ValueError, TypeError, RecursionError):
+            invalid("unsupported YAML value or structure")
+
   extensions_config.json: |
     {
       "mcpServers": {},
       "skills": {}
     }
 
-  # ============================================================================
-  # MIGRATION SCRIPT: sqlite -> postgres database backend
-  # ============================================================================
-  # Mounted at /init-config/migrate_database_to_postgres.py and invoked by the
-  # init-container in deployment.yaml. Idempotently rewrites the `database:`
-  # block in an existing /config/config.yaml (the operator's persisted copy
-  # on the appData hostPath) so chart upgrades flip the backend in place
-  # without losing user-edited fields like `models:`.
-  #
-  # Why python instead of sed/awk: top-level YAML block detection has to
-  # respect indentation, comment lines, and key order. A regex one-liner
-  # gets it wrong on configs that operators have hand-edited, and the
-  # failure mode (silently appending a duplicate `database:` block, then
-  # PyYAML picks one of the two non-deterministically) is hard to debug.
-  # The deer-flow image ships python3.12, so this is free.
   # ============================================================================
   # MIGRATION SCRIPT: sandbox provider <-> ENABLE_SANDBOX
   # ============================================================================
@@ -534,81 +655,6 @@ data:
 
     if __name__ == "__main__":
         sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "/config/config.yaml"))
-  migrate_database_to_postgres.py: |
-    """Rewrite database:/checkpointer: blocks in config.yaml to use postgres.
-
-    Usage: python3 migrate_database_to_postgres.py /path/to/config.yaml
-    """
-    from __future__ import annotations
-
-    import re
-    import sys
-    from pathlib import Path
-
-    POSTGRES_BLOCK = (
-        "\n"
-        "# Auto-injected by init-container (chart >= 1.0.9). The Olares\n"
-        "# `middleware.postgres` provisioner exposes connection details via\n"
-        "# DATABASE_URL (SQLAlchemy + LangGraph checkpointer). To switch\n"
-        "# back to sqlite, remove the postgres middleware block from\n"
-        "# OlaresManifest.yaml and edit this section by hand.\n"
-        "database:\n"
-        "  backend: postgres\n"
-        "  postgres_url: $DATABASE_URL\n"
-    )
-
-
-    def strip_checkpointer_postgres_url(cfg: Path) -> None:
-        """Remove dual-URL leftover from chart < 1.0.7."""
-        text = cfg.read_text(encoding="utf-8")
-        if "checkpointer_postgres_url:" not in text:
-            return
-        lines = [
-            ln for ln in text.splitlines(keepends=True)
-            if "checkpointer_postgres_url:" not in ln
-        ]
-        cfg.write_text("".join(lines), encoding="utf-8")
-        print(f"migrate: removed checkpointer_postgres_url from {cfg}")
-
-    # Match a top-level YAML block whose key is `database` or the legacy
-    # upstream `checkpointer`. The body is any consecutive run of indented
-    # or blank lines following the key. Stops at the next top-level key
-    # (a non-whitespace character at column 0) or end-of-file.
-    BLOCK_RE = re.compile(
-        r"^(?:database|checkpointer):[ \t]*\n(?:[ \t]+[^\n]*\n|[ \t]*\n)*",
-        re.MULTILINE,
-    )
-
-
-    def main(path: str) -> int:
-        cfg = Path(path)
-        if not cfg.exists():
-            print(f"migrate: {cfg} does not exist; nothing to do")
-            return 0
-
-        original = cfg.read_text(encoding="utf-8")
-        # Drop ALL existing database:/checkpointer: blocks. There may be
-        # more than one if a previous chart bug appended duplicates.
-        stripped = BLOCK_RE.sub("", original)
-        # Trim trailing whitespace before re-appending so the final file
-        # is not padded with blank lines after repeated runs.
-        new = stripped.rstrip() + "\n" + POSTGRES_BLOCK
-
-        if new == original:
-            print(f"migrate: {cfg} already on postgres backend; no change")
-            strip_checkpointer_postgres_url(cfg)
-            return 0
-
-        cfg.write_text(new, encoding="utf-8")
-        print(f"migrate: rewrote {cfg} database block -> postgres")
-        strip_checkpointer_postgres_url(cfg)
-        return 0
-
-
-    if __name__ == "__main__":
-        sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "/config/config.yaml"))
-
-  # ============================================================================
   # MIGRATION SCRIPT: legacy ephemeral SQLite -> postgres conversation history
   # ============================================================================
   # Mounted into the *gateway* container at /migrate (see deployment.yaml).
