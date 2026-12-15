@@ -25,6 +25,8 @@
 {{- end -}}
 
 {{- define "bgererankerv2m3.rerankTag" -}}v0.0.4{{- end -}}
+{{- define "bgererankerv2m3.rerankCuda12Tag" -}}v0.0.6{{- end -}}
+{{- define "bgererankerv2m3.rerankCuda13Tag" -}}v0.0.6{{- end -}}
 {{- define "bgererankerv2m3.llmInitTag" -}}v1.7.21{{- end -}}
 {{- /* RuntimeQueue serializes scoring through exactly one active permit. */ -}}
 {{- define "bgererankerv2m3.maxConcurrency" -}}1{{- end -}}

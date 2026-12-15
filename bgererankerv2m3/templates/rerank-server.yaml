@@ -16,6 +16,8 @@
 {{- $gpuObj := .Values.GPU | default dict -}}
 {{- $cudaMajor := $gpuObj.Cuda | default 12 -}}
 {{- $rerankTag := include "bgererankerv2m3.rerankTag" . -}}
+{{- $rerankCuda12Tag := include "bgererankerv2m3.rerankCuda12Tag" . -}}
+{{- $rerankCuda13Tag := include "bgererankerv2m3.rerankCuda13Tag" . -}}
 {{- $modelId := include "bgererankerv2m3.modelId" . -}}
 {{- $rerankImage := printf "docker.io/beclab/rerank-server:%s-onnx-cpu" $rerankTag -}}
 {{- $accelerator := "cpu" -}}
@@ -38,19 +40,19 @@
 {{- $memLimit = "4Gi" -}}
 {{- else -}}
 {{- if ge (float64 $cudaMajor) 13.0 -}}
-{{- $rerankImage = printf "docker.io/beclab/rerank-server:%s-onnx-cuda13" $rerankTag -}}
+{{- $rerankImage = printf "docker.io/beclab/rerank-server:%s-onnx-cuda13" $rerankCuda13Tag -}}
 {{- else -}}
-{{- $rerankImage = printf "docker.io/beclab/rerank-server:%s-onnx-cuda12" $rerankTag -}}
+{{- $rerankImage = printf "docker.io/beclab/rerank-server:%s-onnx-cuda12" $rerankCuda12Tag -}}
 {{- end -}}
 {{- $accelerator = "nvidia" -}}
 {{- $cpuRequest = "500m" -}}
 {{- $memRequest = "1Gi" -}}
 {{- $cpuLimit = "2" -}}
-{{- $memLimit = "2Gi" -}}
+{{- $memLimit = "12Gi" -}}
 {{- end -}}
 {{- end -}}
 {{- $needDri := $isIntelMode -}}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -122,6 +124,10 @@ spec:
               value: "0.0.0.0"
             - name: RERANK_PORT
               value: "8080"
+{{- if and $isNvidia (not $isGb10) }}
+            - name: RERANK_BATCH_SIZE
+              value: "1"
+{{- end }}
             - name: HF_HUB_CACHE
               value: /cache/hf/hub
             - name: WAIT_TIMEOUT
@@ -146,6 +152,27 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+          startupProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 120
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
@@ -176,6 +203,9 @@ spec:
             limits:
               cpu: "{{ $cpuLimit }}"
               memory: "{{ $memLimit }}"
+{{- if and $isNvidia (not $isGb10) }}
+              nvidia.com/gpumem: "{{ $gpuMemMi }}"
+{{- end }}
 ---
 apiVersion: v1
 kind: Service
