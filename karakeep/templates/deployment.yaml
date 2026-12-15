@@ -39,20 +39,141 @@ spec:
         io.kompose.service: karakeep
     spec:
       initContainers:
-      - name: init-permissions
+      - name: migrate-legacy-data
         image: "docker.io/beclab/karakeep-app-karakeep:0.35.0"
         imagePullPolicy: IfNotPresent
-        command:
-          - node
-          - /migration/migrate.cjs
+        command: ["node", "-e"]
+        args:
+          - |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const {createHash} = require('node:crypto');
+            const Database = require('/db_migrations/node_modules/better-sqlite3');
+            const root = '/var/lib/karakeep';
+            const data = path.join(root, 'data');
+            const work = path.join(root, '.karakeep-uid1000');
+            const original = path.join(work, 'original');
+            const stage = path.join(work, 'staging');
+            const stat = p => fs.lstatSync(p, {throwIfNoEntry: false});
+            function directory(p) {
+              const st = stat(p);
+              if (st && !st.isDirectory()) throw Error('Expected directory: ' + p);
+              return !!st;
+            }
+            function digest(file) {
+              const h = createHash('sha256');
+              const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+              try {
+                let n;
+                const buf = Buffer.allocUnsafe(256 * 1024);
+                while ((n = fs.readSync(fd, buf, 0, buf.length, null))) h.update(buf.subarray(0, n));
+                return h.digest('hex');
+              } finally { fs.closeSync(fd); }
+            }
+            function copy(src, dst) {
+              fs.mkdirSync(dst, {mode: 0o750});
+              for (const entry of fs.readdirSync(src, {withFileTypes:true})) {
+                const from = path.join(src, entry.name);
+                const to = path.join(dst, entry.name);
+                if (entry.isDirectory()) copy(from, to);
+                else if (entry.isFile()) {
+                  fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+                  fs.chmodSync(to, 0o600);
+                  if (digest(from) !== digest(to)) throw Error('Copy mismatch: ' + from);
+                } else throw Error('Unsupported legacy entry: ' + from);
+              }
+            }
+            function validate() {
+              for (const name of ['db.db','queue.db']) {
+                const file = path.join(stage, name);
+                if (!stat(file)) continue;
+                const db = new Database(file, {readonly:true, fileMustExist:true});
+                try {
+                  if (db.pragma('integrity_check',{simple:true}) !== 'ok') throw Error('Invalid database: ' + name);
+                  if (name === 'db.db' && db.pragma('table_info("user")').some(c => c.name === 'salt') &&
+                      db.prepare('SELECT 1 FROM user GROUP BY lower(email) HAVING count(*) > 1 LIMIT 1').get())
+                    throw Error('Resolve case-insensitive email conflicts on the previous version first');
+                } finally { db.close(); }
+              }
+            }
+            const marker = path.join(work, 'checked-v1');
+            const identity = () => String(fs.lstatSync(data, {bigint:true}).ino);
+            function complete() {
+              const tmp = path.join(work, 'checked-v1.tmp');
+              if (stat(tmp)) fs.unlinkSync(tmp);
+              fs.writeFileSync(tmp, identity(), {flag:'wx', mode:0o600});
+              fs.renameSync(tmp, marker);
+            }
+            function inspect(dir, plan) {
+              for (const name of fs.readdirSync(dir)) {
+                const file = path.join(dir, name);
+                const st = fs.lstatSync(file, {bigint:true});
+                if (!st.isDirectory() && !st.isFile()) throw Error('Unsupported data entry: ' + file);
+                try {
+                  fs.accessSync(file, fs.constants.R_OK | (st.isDirectory() ? fs.constants.X_OK : 0));
+                } catch {
+                  throw Error('UID 1000 cannot read ' + file + '. Ask an administrator to restore access before retrying.');
+                }
+                if (st.uid !== 1000n) plan.copy = true;
+                const block = plan.block;
+                plan.bytes += st.isDirectory() ? block : ((st.size + block - 1n) / block) * block;
+                if (st.isDirectory()) inspect(file, plan);
+              }
+            }
+            // Recreate stops the old writers. Keep the original until the user verifies the upgrade.
+            function prepare() {
+              if (!directory(work)) fs.mkdirSync(work, {mode:0o700});
+              const saved = directory(original);
+              const staged = directory(stage);
+              if (saved && staged) {
+                // A crash between renames may leave a platform-created empty data directory.
+                if (directory(data) && fs.readdirSync(data).length) throw Error('Ambiguous migration state. Inspect data and backup');
+                fs.renameSync(original, data);
+              } else if (saved && (!directory(data) || !fs.readdirSync(data).length)) {
+                throw Error('Missing active data. Inspect the saved original before restoring');
+              }
+              if (!directory(data)) fs.mkdirSync(data, {mode:0o750});
+              if (!staged && stat(marker)?.isFile() && fs.readFileSync(marker, 'utf8') === identity()) {
+                console.log('Data already checked. Skipping scan.');
+                return;
+              }
+              if (staged) fs.rmSync(stage, {recursive:true});
+              const plan = {copy:false, bytes:0n, block:fs.statfsSync(root, {bigint:true}).bsize};
+              inspect(data, plan);
+              if (!plan.copy) {
+                complete();
+                console.log('Data checked. No copy needed.');
+                return;
+              }
+              if (stat(original)) throw Error('Previous original already exists. Inspect backup before retrying');
+              const space = fs.statfsSync(root, {bigint:true});
+              const free = space.bavail * space.bsize;
+              const reserve = 64n * 1024n * 1024n;
+              const required = plan.bytes + (plan.bytes / 10n > reserve ? plan.bytes / 10n : reserve);
+              if (free < required) throw Error(`Not enough free space for migration: need ${required} bytes, available ${free} bytes`);
+              try {
+                copy(data, stage);
+                validate();
+              } catch (error) {
+                if (directory(stage)) fs.rmSync(stage, {recursive:true});
+                throw error;
+              }
+              fs.renameSync(data, original);
+              fs.renameSync(stage, data);
+              complete();
+              console.log('Legacy data copied and verified. Original retained in .karakeep-uid1000/original');
+            }
+            prepare();
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         volumeMounts:
           - name: app-data
             mountPath: /var/lib/karakeep
-          - name: migration
-            mountPath: /migration
-            readOnly: true
-        securityContext:
-          runAsUser: 0
         resources:
           requests:
             cpu: 100m
@@ -199,9 +320,6 @@ spec:
             mountPath: /meili_data
             subPath: meili_data
       volumes:
-      - name: migration
-        configMap:
-          name: {{ .Release.Name }}-migration
       - name: app-data
         hostPath:
           type: DirectoryOrCreate
