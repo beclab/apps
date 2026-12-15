@@ -30,12 +30,16 @@ spec:
         runAsUser: 1000
         runAsGroup: 1000
       initContainers:
-        # subPath file mount creates config/ as root; www-data must own it to write config.php
-        - name: init-config-permissions
+        - name: init-config
           image: "docker.io/beclab/harveyff-nextcloud:31.0.14-bridge.3"
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           env:
             - name: POSTGRES_PASSWORD
               valueFrom:
@@ -60,10 +64,22 @@ spec:
                   exit 1
                 fi
               fi
+              # Create config/ before the zz-olares.config.php subPath mount would create it as root.
               mkdir -p /var/www/html/config /var/www/html/data
-              chown 1000:1000 /var/www/html /var/www/html/config /var/www/html/data
-              if [ -f /var/www/html/nextcloud-init-sync.lock ]; then
-                chown 1000:1000 /var/www/html/nextcloud-init-sync.lock
+              for d in /var/www/html /var/www/html/config /var/www/html/data; do
+                if [ ! -w "$d" ]; then
+                  echo >&2 "$d is not writable by UID 1000; repair its ownership explicitly before resuming"
+                  exit 1
+                fi
+              done
+              # Recreate has stopped the previous entrypoint. Only discard an unwritable regular lock.
+              lock=/var/www/html/nextcloud-init-sync.lock
+              if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+                echo >&2 "Unexpected Nextcloud lock type at $lock"
+                exit 1
+              elif [ -f "$lock" ] && [ ! -w "$lock" ]; then
+                echo "Removing unwritable legacy Nextcloud initialization lock"
+                rm -f -- "$lock"
               fi
               if [ ! -f /var/www/html/config/config.php ]; then
                 table_count="$(php -r '
@@ -85,11 +101,6 @@ spec:
                   if [ ! -e "/var/www/html/config/$b" ]; then
                     cp "$f" "/var/www/html/config/$b"
                   fi
-                done
-                chown 1000:1000 /var/www/html/config /var/www/html/config/CAN_INSTALL
-                for f in /var/www/html/config/*.php; do
-                  [ -f "$f" ] || continue
-                  chown 1000:1000 "$f"
                 done
 
                 # A failed 1.0.23+ fresh install leaves the copied version.php
@@ -116,6 +127,10 @@ spec:
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           env:
             - name: MIGRATION_STAGE
               value: "31"
@@ -141,6 +156,10 @@ spec:
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           env:
             - name: MIGRATION_STAGE
               value: "32"
@@ -282,10 +301,6 @@ spec:
         - name: data
           hostPath:
             path: "{{ .Values.userspace.appData }}/nextcloud/data"
-            type: DirectoryOrCreate
-        - name: config
-          hostPath:
-            path: "{{ .Values.userspace.appData }}/nextcloud/config"
             type: DirectoryOrCreate
         - name: external-storage
           hostPath:
