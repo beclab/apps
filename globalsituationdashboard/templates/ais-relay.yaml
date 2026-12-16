@@ -1,0 +1,138 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ais-relay
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: ais-relay
+spec:
+  replicas: {{ (index .Values.workloads "ais-relay").replicaCount }}
+  selector:
+    matchLabels:
+      app: ais-relay
+  template:
+    metadata:
+      labels:
+        app: ais-relay
+      annotations:
+        checksum/relay-inputs: {{ include (print $.Template.BasePath "/relay-inputs.yaml") . | sha256sum }}
+        checksum/env: {{ include (print $.Template.BasePath "/env-secret.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
+      volumes:
+      - name: adapted
+        emptyDir: {}
+      initContainers:
+      - name: prepare-router
+        image: {{ .Values.images.aisRelay }}
+        securityContext:
+          runAsUser: 1000
+          runAsNonRoot: true
+        command:
+        - node
+        - -e
+        - |
+{{ include "worldmonitor.prepareRouter" . | indent 10 }}
+        - "/app/scripts/ais-relay.cjs"
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            cpu: 250m
+            memory: 128Mi
+        volumeMounts:
+        - name: adapted
+          mountPath: /adapted
+      {{- end }}
+      containers:
+      - name: ais-relay
+        image: {{ .Values.images.aisRelay }}
+        {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
+        volumeMounts:
+        - name: adapted
+          mountPath: "/app/scripts/ais-relay.cjs"
+          subPath: entry
+          readOnly: true
+        {{- end }}
+        ports:
+        - containerPort: 3004
+        envFrom:
+        - secretRef:
+            name: worldmonitor-relay-inputs
+        env:
+        - name: PORT
+          value: "3004"
+        - name: RELAY_SHARED_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: RELAY_SHARED_SECRET
+        - name: WORLDMONITOR_RELAY_KEY
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: WORLDMONITOR_RELAY_KEY
+        - name: UPSTASH_REDIS_REST_URL
+          value: http://redis-rest:8079
+        - name: UPSTASH_REDIS_REST_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: REDIS_TOKEN
+        - name: UPSTASH_ALLOW_INSECURE_HTTP
+          value: "true"
+        - name: API_BASE_URL
+          value: http://worldmonitor:8080
+        - name: MARKET_YAHOO_REFRESH_INTERVAL_MS
+          value: "900000"
+        {{- $keys := list "LLM_API_URL" "LLM_API_KEY" "LLM_MODEL" "OPENROUTER_API_KEY" "AISSTREAM_API_KEY" "FINNHUB_API_KEY" }}
+        {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
+        {{- $keys = concat $keys (list "OLLAMA_API_URL" "OLLAMA_MODEL" "OLLAMA_API_KEY") }}
+        {{- end }}
+        {{- range $keys }}
+        - name: {{ . }}
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-env
+              key: {{ . }}
+        {{- end }}
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 3004
+          periodSeconds: 10
+          timeoutSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 3004
+          initialDelaySeconds: 30
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 5
+        resources:
+          requests:
+            cpu: 50m
+            memory: 192Mi
+          limits:
+            cpu: "1"
+            memory: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ais-relay
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app: ais-relay
+  ports:
+  - name: http
+    port: 3004
+    targetPort: 3004

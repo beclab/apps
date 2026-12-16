@@ -1,0 +1,114 @@
+# Bundled instead of Olares middleware: the rate limiter's non-Lua fallback
+# sends `EXPIRE key ttl NX` (Redis 7), which the system Redis (kvrocks,
+# Redis 6.0 protocol) rejects, so every browser session mint fails with 503.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: redis
+spec:
+  replicas: {{ .Values.workloads.redis.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      initContainers:
+      - name: init-permissions
+        image: {{ .Values.images.busybox }}
+        resources:
+          requests:
+            cpu: 5m
+            memory: 4Mi
+          limits:
+            cpu: 100m
+            memory: 32Mi
+        command:
+        - sh
+        - -c
+        - mkdir -p /data/redis && chown 1000:1000 /data/redis
+        securityContext:
+          runAsUser: 0
+        volumeMounts:
+        - name: cache
+          mountPath: /data
+      containers:
+      - name: redis
+        image: {{ .Values.images.redis }}
+        command:
+        - redis-server
+        args:
+        - /etc/redis-auth/redis.conf
+        # Keep working data between long sweeps. Leave room for RDB copy-on-write.
+        - --maxmemory
+        - 1024mb
+        - --maxmemory-policy
+        - allkeys-lru
+        - --dir
+        - /data
+        - --save
+        - "300 1"
+        ports:
+        - containerPort: 6379
+        readinessProbe:
+          tcpSocket:
+            port: 6379
+          periodSeconds: 10
+        livenessProbe:
+          tcpSocket:
+            port: 6379
+          initialDelaySeconds: 15
+          periodSeconds: 30
+        resources:
+          requests:
+            cpu: 20m
+            memory: 512Mi
+          limits:
+            cpu: 500m
+            memory: 2Gi
+        volumeMounts:
+        - name: cache
+          mountPath: /data
+          subPath: redis
+        - name: redis-auth
+          mountPath: /etc/redis-auth
+          readOnly: true
+      volumes:
+      - name: redis-auth
+        secret:
+          secretName: worldmonitor-internal
+          defaultMode: 0440
+          items:
+          - key: redis.conf
+            path: redis.conf
+      - name: cache
+        hostPath:
+          path: {{ .Values.userspace.appCache }}
+          type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app: redis
+  ports:
+  - name: redis
+    port: 6379
+    targetPort: 6379

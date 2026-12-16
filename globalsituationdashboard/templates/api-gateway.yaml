@@ -1,0 +1,85 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-gateway
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: api-gateway
+spec:
+  replicas: {{ (index .Values.workloads "api-gateway").replicaCount }}
+  selector:
+    matchLabels:
+      app: api-gateway
+  template:
+    metadata:
+      labels:
+        app: api-gateway
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/api-gateway-config.yaml") . | sha256sum }}
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+      - name: api-gateway
+        image: {{ .Values.images.apiGateway }}
+        ports:
+        - containerPort: 8081
+        - containerPort: 8082
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8081
+          periodSeconds: 10
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8081
+          initialDelaySeconds: 10
+          periodSeconds: 30
+        resources:
+          requests:
+            cpu: 10m
+            memory: 16Mi
+          limits:
+            cpu: 200m
+            memory: 128Mi
+        volumeMounts:
+        - name: config
+          mountPath: /etc/nginx/conf.d/default.conf
+          subPath: default.conf
+          readOnly: true
+        - name: config
+          mountPath: /srv/keypage
+          readOnly: true
+      volumes:
+      - name: config
+        secret:
+          secretName: api-gateway-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: worldmonitor-api
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app: api-gateway
+  ports:
+  - name: http
+    port: 8081
+    targetPort: 8081
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: worldmonitor-keys
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app: api-gateway
+  ports:
+  - name: http
+    port: 8082
+    targetPort: 8082
