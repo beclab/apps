@@ -1,0 +1,198 @@
+{{- $router := eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" -}}
+{{- $jobs := list "lib/food-prices-adapters/csblv" "seed-supply-chain-trade" "seed-food-stocks" "seed-economy" "seed-eia-petroleum" "seed-fuel-prices" "seed-us-cpi" "seed-bls-series" "seed-world-cpi-estat" "seed-bundle-macro" "_regional-energy-source" -}}
+{{- if $router -}}
+{{- $jobs = concat $jobs (list "seed-cyber-incidents" "seed-media-framing" "seed-bundle-derived-signals") -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: seeders
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: seeders
+spec:
+  replicas: {{ .Values.workloads.seeders.replicaCount }}
+  selector:
+    matchLabels:
+      app: seeders
+  template:
+    metadata:
+      labels:
+        app: seeders
+      annotations:
+        checksum/runner: {{ include (print $.Template.BasePath "/seeder-runner.yaml") . | sha256sum }}
+        checksum/inputs: {{ include (print $.Template.BasePath "/seeder-inputs.yaml") . | sha256sum }}
+        checksum/relay-inputs: {{ include (print $.Template.BasePath "/relay-inputs.yaml") . | sha256sum }}
+        checksum/env: {{ include (print $.Template.BasePath "/env-secret.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      volumes:
+      - name: runner
+        configMap:
+          name: worldmonitor-runner
+          defaultMode: 0555
+      - name: adapted-jobs
+        emptyDir: {}
+      # Adapt only the pinned upstream jobs. Fail explicitly on source drift.
+      # No model credentials or news data are needed by the init container.
+      initContainers:
+      - name: prepare-adapted-jobs
+        image: {{ .Values.images.seeders }}
+        command:
+        - node
+        - -e
+        - |
+{{ include "worldmonitor.routerJobs" . | indent 10 }}
+        volumeMounts:
+        - name: adapted-jobs
+          mountPath: /work
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            cpu: 250m
+            memory: 128Mi
+      containers:
+      - name: seeders
+        image: {{ .Values.images.seeders }}
+        command:
+        - /bin/sh
+        - -ec
+        - |
+{{ include "worldmonitor.waitRedis" . | indent 10 }}
+          exec /app/seeders-loop.sh
+        volumeMounts:
+        - name: runner
+          mountPath: /app/scripts/run-seeders.sh
+          subPath: run-seeders.sh
+          readOnly: true
+        {{- range $job := $jobs }}
+        - name: adapted-jobs
+          mountPath: /app/scripts/{{ $job }}.mjs
+          subPath: {{ base $job }}.mjs
+          readOnly: true
+        {{- end }}
+        envFrom:
+        - secretRef:
+            name: worldmonitor-seeder-inputs
+        env:
+        - name: UCDP_ACCESS_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-relay-inputs
+              key: UCDP_ACCESS_TOKEN
+        - name: API_BASE_URL
+          value: http://worldmonitor:8080
+        - name: UPSTASH_REDIS_REST_URL
+          value: http://redis-rest:8079
+        - name: REDIS_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: REDIS_TOKEN
+        - name: WORLDMONITOR_SEED_REFRESH_KEY
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: WORLDMONITOR_SEED_REFRESH_KEY
+        - name: WORLDMONITOR_RELAY_KEY
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: WORLDMONITOR_RELAY_KEY
+        - name: SEED_INTERVAL_SECONDS
+          value: {{ .Values.seeders.intervalSeconds | quote }}
+        - name: SEED_TIMEOUT
+          value: {{ .Values.seeders.timeoutSeconds | quote }}
+        {{- $keys := list "LLM_API_URL" "LLM_API_KEY" "LLM_MODEL" "OPENROUTER_API_KEY" "AISSTREAM_API_KEY" "FINNHUB_API_KEY" "FRED_API_KEY" "EIA_API_KEY" "NASA_FIRMS_API_KEY" "ACLED_EMAIL" "ACLED_PASSWORD" "CLOUDFLARE_API_TOKEN" }}
+        {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
+        {{- $keys = concat $keys (list "OLLAMA_API_URL" "OLLAMA_MODEL" "OLLAMA_API_KEY") }}
+        {{- end }}
+        {{- range $keys }}
+        - name: {{ . }}
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-env
+              key: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            cpu: 50m
+            memory: 256Mi
+          limits:
+            cpu: "1"
+            memory: 2Gi
+      # The stock sweep runs hundreds of scripts serially. Start these feeds
+      # immediately and keep their own cadence. Upstream Redis locks protect
+      # against overlapping runs with the full sweep.
+      - name: priority-feeds
+        image: {{ .Values.images.seeders }}
+        command:
+        - /bin/sh
+        - -ec
+        - |
+          cd /app
+{{ include "worldmonitor.waitRedis" . | indent 10 }}
+          refresh() {
+            while :; do
+              if timeout -k 15 420 node "scripts/seed-$1.mjs"; then
+                sleep "$2"
+              else
+                echo "Retrying $1 in 5 minutes" >&2
+                sleep 300
+              fi
+            done
+          }
+          if [ -n "$CLOUDFLARE_API_TOKEN" ]; then
+            refresh internet-outages 900 &
+          fi
+          # Country detail only reads the hourly score cache. Keep it populated
+          # for MCP clients even when nobody has the dashboard open.
+          refresh_scores() {
+            while :; do
+              if timeout -k 5 40 node --input-type=module -e '
+                const base = "http://worldmonitor:8080/api/";
+                const session = await fetch(base + "wm-session", { method: "POST" });
+                const { token } = await session.json();
+                if (!token) process.exit(1);
+                const scores = await fetch(base + "intelligence/v1/get-risk-scores", {
+                  headers: { "X-WorldMonitor-Key": token }
+                });
+                const data = await scores.json();
+                if (!data.ciiScores?.length || data.degraded || data.stale) process.exit(1);
+              ' 2>/dev/null; then
+                sleep 900
+              else
+                echo "Retrying country scores in 1 minute" >&2
+                sleep 60
+              fi
+            done
+          }
+          refresh_scores &
+          refresh earthquakes 1800 &
+          refresh ioda-connectivity 1800
+        env:
+        - name: UPSTASH_REDIS_REST_URL
+          value: http://redis-rest:8079
+        - name: UPSTASH_REDIS_REST_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: REDIS_TOKEN
+        - name: CLOUDFLARE_API_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-env
+              key: CLOUDFLARE_API_TOKEN
+        resources:
+          requests:
+            cpu: 25m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi

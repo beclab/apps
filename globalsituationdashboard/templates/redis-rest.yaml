@@ -1,0 +1,110 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-rest
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: redis-rest
+spec:
+  replicas: {{ (index .Values.workloads "redis-rest").replicaCount }}
+  selector:
+    matchLabels:
+      app: redis-rest
+  template:
+    metadata:
+      labels:
+        app: redis-rest
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+      - name: redis-rest
+        image: {{ .Values.images.redisRest }}
+        # Pin history and scorecard writes from seed-country-history.mjs and seed-five-factor-scorecard.mjs
+        # at 9ff4c72. Check exact script bytes, batch sizes and key namespaces.
+        command:
+        - node
+        - --input-type=module
+        - -e
+        - |
+          import { registerHooks } from 'node:module';
+          import { readFileSync } from 'node:fs';
+          const entry = new URL('file:///app/redis-rest-proxy.mjs');
+          const source = readFileSync(entry, 'utf8');
+          const marker = 'function isAllowedEval(args) {';
+          if (source.split(marker).length !== 2) throw Error('Unexpected Redis proxy policy');
+          const policy = `function isAllowedEval(args) {
+            if (args.length === 11 && args[2] === '5' &&
+                typeof args[1] === 'string' && args[1].length === 505 &&
+                crypto.createHash('sha256').update(args[1]).digest('hex') ===
+                  '84fb5d31618e78f62ca94a3b298d0ef955b5e31773b7e5db184ed4046804ec83') {
+              const key = 'scorecard:five-factor:v1';
+              return args[3] === key && typeof args[4] === 'string' &&
+                /^scorecard:five-factor:v1:read-model:staging:[a-zA-Z0-9_-]+$/.test(args[4]) &&
+                args[5] === key + ':read-model' && args[6] === 'seed-activated:scorecard:five-factor' &&
+                args[7] === key + ':fingerprint' && args[9] === '259200' && /^[a-f0-9]{64}$/.test(args[10]);
+            }
+            if (args.length === 402 && String(args[2]) === '199' &&
+                typeof args[1] === 'string' && args[1].length === 869 &&
+                crypto.createHash('sha256').update(args[1]).digest('hex') ===
+                  '15dade6e3fe9b0113d874c80eae4d834ff83729b84e51cbcb78de67b542181aa') {
+              const countries = args.slice(3, 199);
+              return countries.every(k => typeof k === 'string' && /^history:country:[A-Z]{2}$/.test(k)) &&
+                new Set(countries).size === 196 && args[199] === 'history:country:index' &&
+                args[200] === 'seed-meta:history:country' && args[201] === 'seed-activated:history:country';
+            }`;
+          registerHooks({load(url, context, next) {
+            if (url !== entry.href) return next(url, context);
+            return {format:'module', shortCircuit:true, source:source.replace(marker, () => policy)};
+          }});
+          await import(entry.href);
+        ports:
+        - containerPort: 8079
+        env:
+        # The image defaults to port 80, which uid 1000 cannot bind here.
+        - name: PORT
+          value: "8079"
+        - name: SRH_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: REDIS_TOKEN
+        - name: SRH_CONNECTION_STRING
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: SRH_CONNECTION_STRING
+        readinessProbe:
+          tcpSocket:
+            port: 8079
+          periodSeconds: 10
+        livenessProbe:
+          tcpSocket:
+            port: 8079
+          initialDelaySeconds: 15
+          periodSeconds: 30
+        # Request bodies are buffered off-heap; the container limit is the only bound.
+        resources:
+          requests:
+            cpu: 20m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-rest
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app: redis-rest
+  ports:
+  - name: http
+    port: 8079
+    targetPort: 8079

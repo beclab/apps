@@ -1,0 +1,114 @@
+{{- $keys := include "worldmonitor.operatorKeys" . -}}
+{{- $api := trimSuffix "/" (trimPrefix "https://" (dig "api" "" (.Values.domain | default dict))) -}}
+{{- $owner := dig "username" "" (.Values.bfl | default dict) -}}
+{{- $dashboard := trimSuffix "/" (trimPrefix "https://" (dig "dashboard" "" (.Values.domain | default dict))) -}}
+{{- if and $dashboard (not (regexMatch "^[a-zA-Z0-9.-]+$" $dashboard)) }}{{ fail "Invalid dashboard hostname" }}{{ end }}
+# Backs the invisible "api" entrance (authLevel internal) so agents can reach
+# the MCP server and REST API without an Olares login. Only /api/ is
+# forwarded. Static paths can fall back to dashboard.html on the web server.
+{{/* IP-based limits can be shared behind the entrance. Authenticated MCP
+minute limits are per operator key. Give independent agents distinct keys. */ -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: api-gateway-config
+  namespace: {{ .Release.Namespace }}
+type: Opaque
+stringData:
+  index.html: |
+{{ .Files.Get "keypage/index.html" | indent 4 }}
+  setup.js: |
+{{ .Files.Get "keypage/setup.js" | indent 4 }}
+  style.css: |
+{{ .Files.Get "keypage/style.css" | indent 4 }}
+  endpoint.json: {{ dict "mcp" (ternary (printf "https://%s/api/mcp" $api) "" (ne $api "")) "custom" (not (empty .Values.olaresEnv.WORLDMONITOR_VALID_KEYS)) | toJson | quote }}
+  key.json: {{ dict "key" (first (splitList "," $keys)) | toJson | quote }}
+  default.conf: |
+    # The gateway has no Olares login. Match exact, case-sensitive key bytes.
+    # Hex escapes prevent operator input from becoming nginx directives.
+    map $http_x_worldmonitor_key $operator_allowed {
+      default 0;
+      {{- range $raw := splitList "," $keys }}
+      {{- $key := trim $raw }}
+      {{- if $key }}
+      {{ printf "~^%s$" (regexReplaceAll "(..)" (printf "%x" $key) "\\x$1") | quote }} 1;
+      {{- end }}
+      {{- end }}
+    }
+
+    server {
+      listen 8081;
+      access_log off;
+      error_log /dev/stderr;
+
+      client_max_body_size 16m;
+      proxy_http_version 1.1;
+      proxy_buffering off;
+      proxy_read_timeout 300s;
+      proxy_send_timeout 300s;
+      proxy_set_header Cookie "";
+      proxy_set_header Host $host;
+      proxy_set_header X-Forwarded-Host $http_host;
+      proxy_set_header X-Forwarded-Proto https;
+      # This entrance authenticates API keys, not client-supplied proxy chains.
+      proxy_set_header X-Forwarded-For $remote_addr;
+      proxy_set_header X-Real-IP $remote_addr;
+      proxy_set_header Forwarded "";
+      proxy_set_header CF-Connecting-IP "";
+      proxy_set_header True-Client-IP "";
+
+      location = /healthz {
+        default_type text/plain;
+        return 200 'ok';
+      }
+
+      # Browser session minting and diagnostics belong to the private UI.
+      location = /api/wm-session { return 404; }
+      location = /api/sidecar-health { return 404; }
+
+      # The generated credential grants access only to MCP on this entrance.
+      location = /api/mcp {
+        if ($operator_allowed = 0) { return 401; }
+        proxy_pass http://worldmonitor:8080;
+      }
+
+      location /api/ {
+        {{- if empty .Values.olaresEnv.WORLDMONITOR_VALID_KEYS }}
+        return 401;
+        {{- else }}
+        if ($operator_allowed = 0) { return 401; }
+        proxy_pass http://worldmonitor:8080;
+        {{- end }}
+      }
+
+      location / {
+        return 404;
+      }
+    }
+
+    # This port is exposed only through the private, signed-in keys entrance.
+    server {
+      listen 8082;
+      access_log off;
+      server_tokens off;
+      root /srv/keypage;
+      etag off;
+      if_modified_since off;
+      add_header Cache-Control "private, no-store" always;
+      add_header X-Content-Type-Options nosniff always;
+      add_header Referrer-Policy no-referrer always;
+      add_header Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors {{ if $dashboard }}https://{{ $dashboard }}{{ else }}'none'{{ end }}; form-action 'none'" always;
+      {{- if and $owner $api }}
+      if ($http_x_bfl_user != {{ $owner | quote }}) { return 403; }
+      {{- else }}
+      return 403;
+      {{- end }}
+      location = / { default_type text/html; try_files /index.html =404; }
+      location = /style.css { }
+      location = /setup.js { }
+      location = /endpoint.json { }
+      location = /key.json {
+        if ($http_x_key_request != "reveal") { return 403; }
+      }
+      location / { return 404; }
+    }

@@ -1,0 +1,178 @@
+{{- $keysHost := trimSuffix "/" (trimPrefix "https://" (dig "keys" "" (.Values.domain | default dict))) -}}
+{{- if and $keysHost (not (regexMatch "^[a-zA-Z0-9.-]+$" $keysHost)) }}{{ fail "Invalid keys hostname" }}{{ end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: globalsituationdashboard
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: worldmonitor
+spec:
+  replicas: {{ .Values.workloads.globalsituationdashboard.replicaCount }}
+  selector:
+    matchLabels:
+      app: worldmonitor
+  template:
+    metadata:
+      labels:
+        app: worldmonitor
+      annotations:
+        checksum/env: {{ include (print $.Template.BasePath "/env-secret.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      enableServiceLinks: false
+      volumes:
+      - name: adapted
+        emptyDir: {}
+      initContainers:
+      - name: prepare-web
+        image: {{ .Values.images.worldmonitor }}
+        securityContext:
+          runAsUser: 101
+          runAsNonRoot: true
+        command:
+        - node
+        - -e
+        - |
+          // The bundled Redis proxy blocks the Upstash sliding-window Lua
+          // script. Use the pinned server's Redis 7 fixed-window counter
+          // instead of silently losing the operator key limit on every call.
+          const fs = require('node:fs');
+          // Keep the credential in a separate Olares origin. Only the
+          // dashboard may embed it, and only this host is added to frame-src.
+          const html = fs.readFileSync('/usr/share/nginx/html/dashboard.html', 'utf8');
+          const headers = fs.readFileSync('/etc/nginx/nginx.conf.template', 'utf8');
+          const frame = "frame-src 'self'";
+          if (html.split('</body>').length !== 2 || headers.split(frame).length !== 2)
+            throw Error('Unexpected dashboard markup or frame policy');
+          const host = {{ $keysHost | toJson }};
+          const script = '<script nonce="wm-static-bootstrap" data-keys="https://' + host + '">' +
+            {{ .Files.Get "keypage/button.js" | toJson }} + '</script>';
+          fs.writeFileSync('/adapted/dashboard.html', host ? html.replace('</body>', () => script + '</body>') : html);
+          fs.writeFileSync('/adapted/nginx.conf.template', host ? headers.replace(frame, frame + ' https://' + host) : headers);
+          const mcp = fs.readFileSync('/app/api/mcp.js', 'utf8');
+          const original = 'await rl2.limit(`key:${hashKeySync(context.apiKey)}`)';
+          const counter = 'await fixedWindowLimit("rl:mcp:operator:" + hashKeySync(context.apiKey), MCP_DEFAULT_BURST_PER_MINUTE, 60)';
+          if (mcp.split(original).length !== 2 ||
+              !mcp.includes('async function fixedWindowLimit(key, limit, windowSeconds)'))
+            throw Error('Unexpected MCP rate limiter in upstream image');
+          fs.writeFileSync('/adapted/mcp.js', mcp.replace(original, counter));
+        {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
+          {
+{{ include "worldmonitor.prepareRouter" . | indent 12 }}
+          }
+        - "/app/api/news/v1/[rpc].js"
+        {{- end }}
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            cpu: 250m
+            memory: 128Mi
+        volumeMounts:
+        - name: adapted
+          mountPath: /adapted
+      containers:
+      - name: worldmonitor
+        image: {{ .Values.images.worldmonitor }}
+        volumeMounts:
+        - name: adapted
+          mountPath: /usr/share/nginx/html/dashboard.html
+          subPath: dashboard.html
+          readOnly: true
+        - name: adapted
+          mountPath: /etc/nginx/nginx.conf.template
+          subPath: nginx.conf.template
+          readOnly: true
+        - name: adapted
+          mountPath: /app/api/mcp.js
+          subPath: mcp.js
+          readOnly: true
+        {{- if eq (toString .Values.olaresEnv.USE_OLARES_ROUTER) "true" }}
+        - name: adapted
+          mountPath: "/app/api/news/v1/[rpc].js"
+          subPath: entry
+          readOnly: true
+        {{- end }}
+        ports:
+        - containerPort: 8080
+        env:
+        - name: UPSTASH_REDIS_REST_URL
+          value: http://redis-rest:8079
+        - name: UPSTASH_REDIS_REST_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: REDIS_TOKEN
+        - name: WM_SESSION_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: WM_SESSION_SECRET
+        - name: RELAY_SHARED_SECRET
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: RELAY_SHARED_SECRET
+        - name: WORLDMONITOR_SEED_REFRESH_KEY
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: WORLDMONITOR_SEED_REFRESH_KEY
+        - name: WORLDMONITOR_RELAY_KEY
+          valueFrom:
+            secretKeyRef:
+              name: worldmonitor-internal
+              key: WORLDMONITOR_RELAY_KEY
+        - name: LOCAL_API_PORT
+          value: "46123"
+        - name: LOCAL_API_MODE
+          value: docker
+        - name: LOCAL_API_CLOUD_FALLBACK
+          value: "false"
+        - name: WS_RELAY_URL
+          value: http://ais-relay:3004
+        # Requests reach nginx through the Olares entrance proxy and the pod's
+        # envoy sidecar; both forward the browser address in X-Forwarded-For.
+        - name: WM_TRUSTED_PROXY_CIDRS
+          value: 127.0.0.1/32,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+        - name: WORLDMONITOR_PUBLIC_HTTPS
+          value: "1"
+        envFrom:
+        - secretRef:
+            name: worldmonitor-env
+        readinessProbe:
+          httpGet:
+            path: /api/sidecar-health
+            port: 8080
+          periodSeconds: 10
+          timeoutSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /api/sidecar-health
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 30
+          timeoutSeconds: 5
+          failureThreshold: 5
+        resources:
+          requests:
+            cpu: 100m
+            memory: 384Mi
+          limits:
+            cpu: "2"
+            memory: 1536Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: worldmonitor
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app: worldmonitor
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
