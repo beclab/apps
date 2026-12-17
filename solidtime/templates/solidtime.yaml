@@ -39,18 +39,29 @@ spec:
         runAsGroup: 1000
         fsGroup: 1000
       initContainers:
-        - name: fix-permissions
+        - name: prepare-directories
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
             - sh
             - '-c'
           args:
             - |
-              for d in /var/www/html/storage /var/www/html/storage/app-storage /var/www/html/storage/logs /cache-logs /cache-logs/logs /etc/app-keys; do
+              set -eu
+              umask 077
+              for d in /var/www/html/storage /var/www/html/storage/app-storage /var/www/html/storage/logs /cache-logs /cache-logs/logs /etc/app-keys/private; do
                 mkdir -p "$d"
-                chown 1000:1000 "$d"
               done
-              chmod 700 /etc/app-keys
+              chmod 700 /etc/app-keys/private
+              legacy=/etc/app-keys/.env
+              key=/etc/app-keys/private/.env
+              if [ -e "$legacy" ] && [ ! -e "$key" ]; then
+                test -s "$legacy"
+                tmp=$(mktemp /etc/app-keys/private/.key.XXXXXX)
+                trap 'rm -f "$tmp"' EXIT
+                cp "$legacy" "$tmp"
+                chmod 600 "$tmp"
+                mv "$tmp" "$key"
+              fi
           resources: { }
           volumeMounts:
             - name: solidtime-data
@@ -63,7 +74,7 @@ spec:
           terminationMessagePolicy: File
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
         - name: backup-database
           image: docker.io/postgres:17-alpine
           securityContext:
@@ -119,6 +130,7 @@ spec:
               readOnly: true
             - name: solidtime-keys
               mountPath: /etc/app-keys
+              subPath: private
             - name: solidtime-data
               mountPath: /var/www/html/storage/app
               subPath: app-storage
@@ -169,7 +181,7 @@ spec:
           volumeMounts:
             - name: solidtime-keys
               mountPath: /var/www/html/.env
-              subPath: .env
+              subPath: private/.env
               readOnly: true
             - name: solidtime-data
               mountPath: /var/www/html/storage/app
@@ -205,7 +217,7 @@ spec:
               readOnly: true
             - name: solidtime-keys
               mountPath: /var/www/html/.env
-              subPath: .env
+              subPath: private/.env
               readOnly: true
             - name: solidtime-data
               mountPath: /var/www/html/storage/app
@@ -264,7 +276,7 @@ spec:
               readOnly: true
             - name: solidtime-keys
               mountPath: /var/www/html/.env
-              subPath: .env
+              subPath: private/.env
               readOnly: true
             - name: solidtime-data
               mountPath: /var/www/html/storage/app
