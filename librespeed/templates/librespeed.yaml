@@ -36,21 +36,6 @@ spec:
         io.kompose.service: librespeed
     spec:
       initContainers:
-        - name: prepare-persistent-state
-          image: docker.io/beclab/harveyff-utils-jq:v0.0.1
-          securityContext:
-            runAsUser: 0
-          command: ["sh", "-ec"]
-          args:
-            - |
-              for d in /data /data/.librespeed-state /data/.php-upgrade-backup; do
-                mkdir -p "$d"
-                chown 1000:1000 "$d"
-              done
-              chmod 750 /data/.librespeed-state /data/.php-upgrade-backup
-          volumeMounts:
-            - name: librespeed-data
-              mountPath: /data
         - name: init-postgres
           image: "docker.io/postgres:17-alpine"
           securityContext:
@@ -72,6 +57,9 @@ spec:
               umask 077
               export PGSSLMODE=require
               folder=/data/.php-upgrade-backup
+              test ! -L "$folder"
+              mkdir -p "$folder"
+              chmod 750 "$folder"
               if [ ! -f "$folder/.pre-6.3.1-complete" ]; then
                 pg_dump -Fc -f "$folder/pre-6.3.1.dump"
                 test -s "$folder/pre-6.3.1.dump"
@@ -128,7 +116,11 @@ spec:
               #              in the main container
 
               umask 077
-              salt=/data/.librespeed-state/obfuscation-salt
+              state=/data/.librespeed-state
+              test ! -L "$state"
+              mkdir -p "$state"
+              chmod 750 "$state"
+              salt="$state/obfuscation-salt"
               if [ ! -e "$salt" ]; then
                 value="0x$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
                 printf '%s\n' "$value" > "$salt.tmp"
@@ -247,7 +239,19 @@ spec:
             - |
               export OBFUSCATION_SALT="$(cat /data/.librespeed-state/obfuscation-salt)"
               [[ "$OBFUSCATION_SALT" =~ ^0x[0-9a-fA-F]{8}$ ]]
-              exec bash /entrypoint.sh
+              # Stage Apache's packaged configuration for the unprivileged server.
+              export APACHE_CONFDIR="$(mktemp -d)"
+              cp -R /etc/apache2/. "$APACHE_CONFDIR/"
+              export APACHE_RUN_DIR="$APACHE_CONFDIR/run" APACHE_LOCK_DIR="$APACHE_CONFDIR/lock"
+              export APACHE_PID_FILE="$APACHE_RUN_DIR/apache2.pid"
+              mkdir -p "$APACHE_RUN_DIR" "$APACHE_LOCK_DIR"
+              # The generated site belongs to this process. PostgreSQL does not use /database.
+              sed -e 's|/etc/apache2/|"${APACHE_CONFDIR}"/|g' \
+                  -e '/^[[:space:]]*chown -R \(apache\|www-data\) \/\(database\|var\/www\/html\)\//s/.*/  :/' \
+                  -e '/^[[:space:]]*mkdir -p \/database\//s/.*/  :/' \
+                  -e 's|^  exec apache2-foreground$|  exec apache2-foreground -d "$APACHE_CONFDIR"|' \
+                  /entrypoint.sh > "$APACHE_CONFDIR/start.sh"
+              exec bash "$APACHE_CONFDIR/start.sh"
           imagePullPolicy: IfNotPresent
           envFrom:
             - configMapRef:
@@ -279,7 +283,7 @@ spec:
                   key: IPINFO_APIKEY
           readinessProbe:
             httpGet:
-              path: /
+              path: {{ if eq ((.Values.olaresEnv | default dict).MODE | default "dual") "backend" }}/empty.php{{ else }}/{{ end }}
               port: {{ .Values.port | default 8080 }}
             initialDelaySeconds: 10
             periodSeconds: 10
@@ -288,7 +292,7 @@ spec:
             failureThreshold: 10
           livenessProbe:
             httpGet:
-              path: /
+              path: {{ if eq ((.Values.olaresEnv | default dict).MODE | default "dual") "backend" }}/empty.php{{ else }}/{{ end }}
               port: {{ .Values.port | default 8080 }}
             initialDelaySeconds: 30
             periodSeconds: 30
@@ -307,6 +311,8 @@ spec:
               containerPort: {{ .Values.port | default 8080 }}
               protocol: TCP
           volumeMounts:
+            - name: generated-site
+              mountPath: /var/www/html
             - name: librespeed-data
               mountPath: /data
               readOnly: true
@@ -319,6 +325,8 @@ spec:
               readOnly: true
       restartPolicy: Always
       volumes:
+        - name: generated-site
+          emptyDir: {}
         - name: librespeed-init-sql
           configMap:
             name: librespeed-init-sql
