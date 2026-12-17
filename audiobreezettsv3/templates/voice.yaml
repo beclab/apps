@@ -1,0 +1,141 @@
+{{- $consoleDomain := first (splitList "," (index .Values.domain .Chart.Name)) -}}
+{{- $oe := .Values.olaresEnv | default dict -}}
+{{- $modelName := $oe.MODEL_NAME | default .Values.voice.model -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: voice-db
+  namespace: {{ .Release.Namespace }}
+type: Opaque
+stringData:
+  password: {{ .Values.postgres.password | quote }}
+---
+{{- $existing := lookup "v1" "Secret" .Release.Namespace "voice-generations" }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: voice-generations
+  namespace: {{ .Release.Namespace }}
+type: Opaque
+data:
+  {{- if and $existing (hasKey $existing.data "token") }}
+  token: {{ index $existing.data "token" | quote }}
+  {{- else }}
+  token: {{ randAlphaNum 48 | b64enc | quote }}
+  {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: voice
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.workloads.voice.replicaCount }}
+  selector:
+    matchLabels:
+      app: voice
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: voice
+    spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      initContainers:
+        - name: init-permissions
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          securityContext:
+            runAsUser: 0
+          command: ["sh", "-ec", "mkdir -p /data/media && chown 1000:1000 /data /data/media"]
+          volumeMounts:
+            - name: voice-data
+              mountPath: /data
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+      containers:
+        - name: voice
+          image: {{ .Values.voice.image | quote }}
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8430
+          env:
+            - name: VOICE_ADDR
+              value: ":8430"
+            - name: VOICE_GENERATIONS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: voice-generations
+                  key: token
+            - name: VOICE_DATA_DIR
+              value: /data
+            - name: VOICE_FIXED_MODEL
+              value: {{ printf "Olares/%s" $modelName | quote }}
+            - name: VOICE_WORKSPACE_NAME
+              value: {{ .Values.voice.name | quote }}
+            - name: VOICE_WORKSPACE_ICON_URL
+              value: {{ .Values.voice.icon | quote }}
+            - name: VOICE_MODEL_MANAGEMENT_URL
+              value: {{ printf "https://%s/model-console/" $consoleDomain | quote }}
+            - name: VOICE_MODEL_CONSOLE_URL
+              value: "http://download-svc:8090"
+            - name: ROUTER_BASE_URL
+              value: {{ printf "https://router.%s/v1" .Values.user.zone | quote }}
+            - name: OLARES_APP_ID
+              value: {{ .Values.appId | default .Chart.Name | quote }}
+            - name: POSTGRES_HOST
+              value: {{ .Values.postgres.host | quote }}
+            - name: POSTGRES_PORT
+              value: {{ .Values.postgres.port | quote }}
+            - name: POSTGRES_USER
+              value: {{ .Values.postgres.username | quote }}
+            - name: POSTGRES_DB
+              value: {{ .Values.postgres.databases.voice | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: voice-db
+                  key: password
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /livez
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 30
+          resources:
+            requests: {cpu: 250m, memory: 256Mi}
+            limits: {cpu: "2", memory: 2Gi}
+          volumeMounts:
+            - name: voice-data
+              mountPath: /data
+      volumes:
+        - name: voice-data
+          hostPath:
+            path: {{ printf "%s/voice" .Values.userspace.appData | quote }}
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: voice-svc
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app: voice
+  ports:
+    - name: http
+      port: 8430
+      targetPort: http

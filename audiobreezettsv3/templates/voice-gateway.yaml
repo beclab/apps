@@ -1,0 +1,195 @@
+{{- define "voice.gateway.proxyHeaders" -}}
+proxy_set_header Host $host;
+proxy_set_header X-Forwarded-Host $http_host;
+proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection $connection_upgrade;
+{{- end -}}
+{{- define "voice.gateway.config" -}}
+{{- $voiceDomain := first (splitList "," (index .Values.domain "voice-workbench")) -}}
+{{- $entryDomain := first (splitList "," (index .Values.domain .Chart.Name)) -}}
+{{- $entryLabel := first (splitList "." $entryDomain) -}}
+{{- $voiceLabel := first (splitList "." $voiceDomain) -}}
+pid /tmp/nginx.pid;
+error_log /dev/stderr;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    include /usr/local/openresty/nginx/conf/mime.types;
+    default_type application/octet-stream;
+    access_log /dev/stdout;
+    client_body_temp_path /tmp/client_body;
+    proxy_temp_path /tmp/proxy;
+    fastcgi_temp_path /tmp/fastcgi;
+    uwsgi_temp_path /tmp/uwsgi;
+    scgi_temp_path /tmp/scgi;
+
+    map $http_upgrade $connection_upgrade {
+        default upgrade;
+        "" close;
+    }
+
+    # A shared gateway serves multiple users. Only the entrance label changes.
+    map $host $voice_url {
+        default "";
+        "~^{{ $entryLabel | regexQuoteMeta }}[.](?<voice_zone>[a-z0-9-]+(?:[.][a-z0-9-]+)+)$" https://{{ $voiceLabel }}.$voice_zone/;
+    }
+
+    server {
+        listen 8080;
+        client_max_body_size 128m;
+
+        proxy_http_version 1.1;
+        {{- include "voice.gateway.proxyHeaders" . | nindent 8 }}
+        proxy_redirect off;
+        proxy_buffering off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+
+        location = /__voice_gateway_live {
+            return 200;
+        }
+
+        location = /__voice_live {
+            internal;
+            proxy_pass http://voice-svc:8430/livez;
+            proxy_pass_request_body off;
+            proxy_set_header Content-Length "";
+            proxy_connect_timeout 2s;
+            proxy_read_timeout 3s;
+        }
+
+        location = /__voice_ready {
+            add_header Cache-Control "no-store" always;
+            content_by_lua_block {
+                local voice = ngx.location.capture("/__voice_live")
+                return ngx.exit(voice.status == 200 and ngx.HTTP_NO_CONTENT or ngx.HTTP_SERVICE_UNAVAILABLE)
+            }
+        }
+
+        location = /__voice_handoff.js {
+            default_type application/javascript;
+            add_header Cache-Control "no-store" always;
+            return 200 '(function check(){fetch("/__voice_ready",{cache:"no-store"}).then(function(response){if(response.ok){window.location.replace("/");return;}setTimeout(check,3000);},function(){setTimeout(check,3000);});})();';
+        }
+
+        # The primary entrance still serves the existing engine API and Console assets.
+        location = /v1/generations { return 404; }
+        location ^~ /v1/generations/ { return 404; }
+
+        location / {
+            proxy_pass http://download-svc:8090;
+        }
+
+        # Keep the dashboard available to Settings and to the embedded model status panel.
+        location = /model-console/ {
+            proxy_intercept_errors on;
+            error_page 502 503 504 = @model_console_starting;
+            proxy_pass http://download-svc:8090/;
+        }
+
+        location @model_console_starting {
+            default_type text/html;
+            add_header Cache-Control "no-store" always;
+            return 503 '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="3"><title>Model Console</title><p>Starting Model Console…</p>';
+        }
+
+        location = / {
+            access_by_lua_block {
+                local accept = string.lower(ngx.var.http_accept or "")
+                if ngx.req.get_method() ~= "GET" or
+                    (accept:find("application/json", 1, true) and not accept:find("text/html", 1, true)) then
+                    return
+                end
+                local status = ngx.location.capture("/__voice_ready")
+                if status.status == 204 then
+                    ngx.header["Cache-Control"] = "no-store"
+                    local target = ngx.var.voice_url
+                    if not target or target == "" then
+                        return ngx.exit(ngx.HTTP_BAD_REQUEST)
+                    end
+                    return ngx.redirect(target, ngx.HTTP_MOVED_TEMPORARILY)
+                end
+            }
+            proxy_pass http://download-svc:8090;
+            {{- include "voice.gateway.proxyHeaders" . | nindent 12 }}
+            proxy_set_header Accept-Encoding "";
+            proxy_hide_header Cache-Control;
+            add_header Cache-Control "no-store" always;
+            sub_filter '</body>' '<script src="/__voice_handoff.js" defer></script></body>';
+        }
+    }
+}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: voice-gateway
+  namespace: {{ .Release.Namespace }}
+data:
+  nginx.conf: |
+    {{- include "voice.gateway.config" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: voice-gateway
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ (index .Values.workloads "voice-gateway").replicaCount }}
+  selector:
+    matchLabels:
+      app: voice-gateway
+  template:
+    metadata:
+      labels:
+        app: voice-gateway
+      annotations:
+        checksum/config: {{ include "voice.gateway.config" . | sha256sum }}
+    spec:
+      containers:
+        - name: gateway
+          image: docker.io/openresty/openresty:1.29.2.5-bookworm-fat
+          command: ["/usr/bin/openresty", "-c", "/etc/voice-gateway/nginx.conf", "-g", "daemon off;"]
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /__voice_gateway_live
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /__voice_gateway_live
+              port: http
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {cpu: 100m, memory: 128Mi}
+          volumeMounts:
+            - name: gateway-config
+              mountPath: /etc/voice-gateway
+              readOnly: true
+      volumes:
+        - name: gateway-config
+          configMap:
+            name: voice-gateway
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: voice-gateway
+  namespace: {{ .Release.Namespace }}
+spec:
+  selector:
+    app: voice-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

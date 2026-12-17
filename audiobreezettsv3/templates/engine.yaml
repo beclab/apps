@@ -1,4 +1,4 @@
-{{- /* Breeze TTS 2: official PyTorch in-process. One 3B weight does voices + clone + design. */ -}}
+{{- /* Breeze TTS 2: NVIDIA uses the CUDA image; Intel uses OpenVINO. One 3B weight. */ -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $modelName := $oe.MODEL_NAME | default "" -}}
 {{- $modelSource := $oe.MODEL_SOURCE | default "" -}}
@@ -11,13 +11,11 @@
 {{- end -}}
 {{- end -}}
 {{- $supportsRaw := join "," $supportsKeys -}}
-{{- $engineImage := $oe.ENGINE_IMAGE | default "docker.io/beclab/audio-breeze:v1.1.12" -}}
 {{- $enginePort := int ($oe.ENGINE_PORT | default "8000") -}}
 {{- $cpuRequest := trim ($oe.CPU_REQUEST | default "500m") -}}
 {{- $memRequest := trim ($oe.MEMORY_REQUEST | default "4Gi") -}}
 {{- $cpuLimit := trim ($oe.CPU_LIMIT | default "6") -}}
 {{- $memLimit := trim ($oe.MEMORY_LIMIT | default "16Gi") -}}
-{{- /* GPU is required: Breeze is CUDA. REQUIRED_GPU_MEMORY="0" would start and then fail. */ -}}
 {{- $gpuRaw := trim ($oe.REQUIRED_GPU_MEMORY | default "12Gi") -}}
 {{- $wantGpu := and (ne $gpuRaw "") (ne $gpuRaw "0") -}}
 {{- $gpuMiB := "" -}}
@@ -25,18 +23,26 @@
 {{- if not $gpuType -}}
 {{- if .Values.GPU -}}{{- $gpuType = .Values.GPU.Type | default "nvidia" -}}{{- else -}}{{- $gpuType = "nvidia" -}}{{- end -}}
 {{- end -}}
-{{- $unifiedMem := and $wantGpu (eq $gpuType "nvidia-gb10") -}}
+{{- $isIntel := or (eq $gpuType "intel") (eq $gpuType "intel-gpu") -}}
+{{- $unifiedMem := and $wantGpu (or (eq $gpuType "nvidia-gb10") (eq $gpuType "intel")) -}}
+{{- $engineImage := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-breeze-ov:breeze-audio-tags.1" "docker.io/beclab/audio-breeze:breeze-audio-tags.1" $isIntel) -}}
 {{- if $wantGpu -}}
 {{- $gpuMiB = include "llmbase.gpuMiB" $gpuRaw -}}
 {{- if $unifiedMem -}}
+{{- if eq $gpuType "nvidia-gb10" -}}
 {{- $memRequest = printf "%sMi" $gpuMiB -}}
 {{- $memLimit = printf "%sMi" $gpuMiB -}}
+{{- else if eq $gpuType "intel" -}}
+{{- /* Request 6Gi, not the 12Gi quota. Limit stays 32Gi; + llm-init 4Gi = limitedMemory 36Gi. */ -}}
+{{- $memRequest = "6Gi" -}}
+{{- $memLimit = "32Gi" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- /* Engine-native flags in llm-init's one channel. Filling ENGINE_ARGS replaces the whole string. */ -}}
 {{- $engineArgs := trim ($oe.ENGINE_ARGS | default "") -}}
 {{- if eq $engineArgs "" -}}
-{{- $engineArgs = "--cfg-scale 1 --design-cfg 4 --ref-min-seconds 3 --ref-max-seconds 30 --ref-max-mb 5 --design-min-chars 3 --design-max-chars 500 --max-new-tokens 1500 --max-seq-len 2048" -}}
+{{- $engineArgs = "--cfg-scale 1 --design-cfg 4 --ref-min-seconds 3 --ref-max-seconds 30 --ref-max-mb 5 --design-min-chars 3 --design-max-chars 500 --max-new-tokens 1500 --max-seq-len 2048 --shared-voice-dir /data/shared-voices" -}}
 {{- end -}}
 {{- $modelSan := regexReplaceAll "[^a-z0-9]+" (lower $modelName) "-" | trimAll "-" -}}
 {{- $cname := printf "audio-%s" $modelSan | trunc 63 | trimSuffix "-" -}}
@@ -53,7 +59,7 @@ metadata:
   annotations:
     audio.bytetrade.io/model: "{{ $modelName }}"
     audio.bytetrade.io/supports: "{{ $supportsRaw }}"
-{{- if $wantGpu }}
+{{- if or $isIntel $wantGpu }}
     applications.app.bytetrade.io/gpu-inject: "{{ $cname }}"
 {{- end }}
 spec:
@@ -70,6 +76,46 @@ spec:
         io.kompose.service: audio-engine
     spec:
       restartPolicy: Always
+      initContainers:
+        - name: repair-shared-voice-permissions
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+          command:
+            - sh
+            - -ec
+            - |
+              cd /data/shared-voices
+              # Use the same lock as the engine while repairing published voice cards.
+              if [ -L .voices.lock ] || { [ -e .voices.lock ] && [ ! -f .voices.lock ]; }; then
+                echo 'Invalid shared voice lock file' >&2
+                exit 1
+              fi
+              (
+                flock -x 9
+                chown -h 1000:1000 . .voices.lock
+                chmod g+rwxs .
+                chmod 0660 .voices.lock
+                for card in ./*; do
+                  [ "$card" != ./pending ] && [ -d "$card" ] && [ ! -L "$card" ] || continue
+                  [ -f "$card/meta.json" ] && [ ! -L "$card/meta.json" ] || continue
+                  chown -h 1000:1000 "$card"
+                  chmod g+rwxs "$card"
+                  for file in "$card/meta.json" "$card/prompt.wav" "$card/prompt.txt"; do
+                    [ -f "$file" ] && [ ! -L "$file" ] || continue
+                    [ "$(stat -c %h "$file")" -eq 1 ] || continue
+                    chown -h 1000:1000 "$file"
+                    chmod g+rw "$file"
+                  done
+                done
+              ) 9>>.voices.lock
+          volumeMounts:
+            - name: shared-voices
+              mountPath: /data/shared-voices
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
       volumes:
         - name: hf-cache
           hostPath:
@@ -83,14 +129,32 @@ spec:
           hostPath:
             path: "{{ .Values.userspace.appData }}/voices"
             type: DirectoryOrCreate
+        - name: shared-voices
+          hostPath:
+            path: "{{ .Values.userspace.appCommon }}/tts/voices"
+            type: DirectoryOrCreate
         - name: run-state
           hostPath:
-            path: "{{ printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name }}"
+            path: "{{ printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name }}"
             type: DirectoryOrCreate
         - name: wrappers
           configMap:
             name: audio-wrappers
             defaultMode: 0555
+{{- if $isIntel }}
+        - name: dri
+          hostPath:
+            path: /dev/dri
+            type: Directory
+        - name: drm
+          hostPath:
+            path: /sys/class/drm
+            type: Directory
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+{{- end }}
       containers:
         - name: {{ $cname }}
           image: "{{ $engineImage }}"
@@ -111,6 +175,8 @@ spec:
               value: "{{ $oe.LOG_LEVEL | default "info" }}"
             - name: WRAPPER_COMMON
               value: /run/llm-init/wrappers/common.sh
+            - name: OLARES_GPU_MODE
+              value: "{{ $gpuType }}"
             - name: ENGINE_ARGS
               value: {{ $engineArgs | quote }}
 {{- if $wantGpu }}
@@ -152,23 +218,33 @@ spec:
               mountPath: /tmp
             - name: voices
               mountPath: /data/voices
+            - name: shared-voices
+              mountPath: /data/shared-voices
             - name: run-state
               mountPath: /run/llm-init
               readOnly: true
             - name: wrappers
               mountPath: /wrappers
               readOnly: true
+{{- if $isIntel }}
+            - name: dri
+              mountPath: /dev/dri
+            - name: drm
+              mountPath: /sys/class/drm
+            - name: dshm
+              mountPath: /dev/shm
+{{- end }}
           resources:
             requests:
               cpu: "{{ $cpuRequest }}"
               memory: "{{ $memRequest }}"
-{{- if and $wantGpu (not $unifiedMem) }}
+{{- if and $wantGpu (not $unifiedMem) (not $isIntel) }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
             limits:
               cpu: "{{ $cpuLimit }}"
               memory: "{{ $memLimit }}"
-{{- if and $wantGpu (not $unifiedMem) }}
+{{- if and $wantGpu (not $unifiedMem) (not $isIntel) }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
 ---

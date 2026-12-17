@@ -1,4 +1,4 @@
-{{- /* llm-init (ENGINE_KIND=audio) is the whole entrance: it downloads MODEL_SOURCE and proxies /v1/* to the engine. */ -}}
+{{- /* llm-init (ENGINE_KIND=audio) serves the download dashboard: it downloads MODEL_SOURCE and proxies /v1/* to the engine. */ -}}
 {{- $clientDomainENV := split "," .Values.domain.audiobreezettsv3 -}}
 {{- $clientDomain := index $clientDomainENV "_0" -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
@@ -17,7 +17,7 @@
 {{- $logLevel := $oe.LOG_LEVEL | default "debug" -}}
 {{- $hfEndpoint := $oe.HF_ENDPOINT | default "" -}}
 {{- $hfToken := $oe.HF_TOKEN | default "" -}}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -42,6 +42,10 @@ spec:
     spec:
       restartPolicy: Always
       volumes:
+        - name: legacy-run-state
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
+            type: DirectoryOrCreate
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
@@ -51,6 +55,38 @@ spec:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
       initContainers:
+        - name: migrate-run-state
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          command:
+            - sh
+            - -ec
+            - |
+              mkdir -p /run/llm-init
+              chown 1000:1000 /run/llm-init
+              if [ -f /run/llm-init/model-spec.json ]; then
+                exit 0
+              fi
+              if [ -f /legacy-run-state/model-spec.json ]; then
+                # Publish the config last so an interrupted copy can be retried.
+                stage=/run/llm-init/.legacy-migration
+                mkdir -p "$stage"
+                cp -a /legacy-run-state/. "$stage/"
+                mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
+                cp -a "$stage/." /run/llm-init/
+                rm -rf "$stage"
+                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
+              fi
+          volumeMounts:
+            - name: legacy-run-state
+              mountPath: /legacy-run-state
+              readOnly: true
+            - name: run-state
+              mountPath: /run/llm-init
+          securityContext:
+            runAsUser: 0
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
         - name: init-chown
           image: docker.io/beclab/aboveos-busybox:1.37.0
           command:
@@ -66,9 +102,16 @@ spec:
             runAsUser: 0
       containers:
         - name: llm-init
-          image: docker.io/beclab/llm-init:v1.7.13
+          image: {{ .Values.llmInitImage | quote }}
           imagePullPolicy: IfNotPresent
           env:
+            - name: VOICE_GENERATIONS_URL
+              value: "http://voice-svc:8430"
+            - name: VOICE_GENERATIONS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: voice-generations
+                  key: token
             - name: ENGINE_KIND
               value: "audio"
             - name: MODEL_NAME
@@ -79,12 +122,6 @@ spec:
               value: "{{ $modelSupports }}"
             - name: MODEL_SOURCE
               value: "{{ $modelSource }}"
-            - name: TTS_SPEED_MIN
-              value: "{{ $oe.TTS_SPEED_MIN }}"
-            - name: TTS_SPEED_DEFAULT
-              value: "{{ $oe.TTS_SPEED_DEFAULT }}"
-            - name: TTS_SPEED_MAX
-              value: "{{ $oe.TTS_SPEED_MAX }}"
 {{- if $hfEndpoint }}
             - name: HF_ENDPOINT
               value: "{{ $hfEndpoint }}"
@@ -93,6 +130,9 @@ spec:
             - name: HF_TOKEN
               value: "{{ $hfToken }}"
 {{- end }}
+            # Internal HF mirror does not proxy Xet. A 0-byte blob still counts as downloaded, so the next start never refetches tokenizer_config.json.
+            - name: HF_HUB_DISABLE_XET
+              value: "1"
             - name: MAX_CONCURRENT_DOWNLOADS
               value: "1"
             - name: RUN_DIR

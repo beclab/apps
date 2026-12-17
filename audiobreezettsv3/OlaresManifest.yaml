@@ -7,7 +7,7 @@ metadata:
   description: "A text-to-speech model with built-in, cloned, and description-based voices"
   appid: audiobreezettsv3
   title: Breeze TTS 2
-  version: '1.0.17'
+  version: '1.0.41'
   categories:
     - AI
     - models
@@ -24,19 +24,82 @@ sharedEntrances:
     invisible: true
     authLevel: internal
     icon: https://app.cdn.olares.com/appstore/audioengines/soulx/icon.png
-# Entrance -> llm-init (download-svc:8090): dashboard on "/", engine /v1/* reverse-proxied; authLevel internal.
+# The primary entrance opens Voice as soon as the workbench is available.
 entrances:
   - name: audiobreezettsv3
-    port: 8090
-    host: download-svc
+    port: 8080
+    host: voice-gateway
     title: Breeze TTS 2
     icon: https://app.cdn.olares.com/appstore/audioengines/soulx/icon.png
     openMethod: window
     authLevel: internal
+  - name: voice-workbench
+    host: voice-svc
+    port: 8430
+    title: Breeze TTS 2
+    icon: https://app.cdn.olares.com/appstore/audioengines/soulx/icon.png
+    openMethod: window
+    authLevel: private
+    invisible: true
 workloadReplicas:
   audiobreezettsv3: 1
   llminit: 1
+  voice: 1
+  voice-gateway: 1
 spec:
+  upgradeDescription: |
+    **1.0.41**
+
+    - Restores the voice editor and speech engine from version 1.0.39.
+
+    **1.0.39**
+
+    - When another app requests speech without specifying a voice, the app now looks for a preset that matches the language of the text. Any voice you select still takes priority.
+
+    **1.0.37**
+
+    - Updated to the official Model Console 1.7.31 release for asynchronous speech generation through Router.
+
+    **1.0.36**
+
+    - If the database goes offline after speech is generated, the app keeps the audio and restores it to your history when the connection returns, even after a restart.
+
+    **1.0.35**
+
+    - Opening the app now keeps you in your own workspace so you can see your speech history, even after the model finishes loading.
+
+    **1.0.34**
+
+    - Fixed unnecessary failed requests when generating multiple paragraphs on models that handle one request at a time.
+
+    **1.0.33**
+
+    - Speech generated from Lares appears in this app’s history. Retrying the same request reuses the existing task and preserves the current workbench.
+
+    **1.0.31**
+
+    Speech generated through Router's asynchronous API appears in this app's history. Queued speech jobs resume after a restart.
+
+    **1.0.30**
+
+    The app opens the Voice workspace while the model downloads or starts. The app name, icon, and sidebar stay visible while the main area shows model status. When the model is ready, the main area automatically returns to Text to Speech.
+
+    **1.0.29**
+
+    When the speech model is busy, your request waits in a queue and continues automatically when the model is available. You can cancel while waiting. Download generated audio as WAV or MP3.
+
+    **1.0.28**
+
+    The Audio tags menu is available again in Voice. Add laughter, coughs, throat clearing, and sighs to Chinese and English scripts.
+
+    **1.0.27**
+
+    Repairs permissions on existing shared voices at startup and keeps new or edited shared voices accessible to compatible speech engines.
+
+    **1.0.26**
+
+    Fixed an issue that could make a ready Breeze model appear unavailable in Voice.
+    After the model is downloaded and ready, the app opens Voice automatically. Use Manage model in Voice Settings to open Model Console.
   onlyAdmin: true
   versionName: 'BreezeBlue/Breeze-TTS-2'
   fullDescription: |
@@ -77,24 +140,38 @@ spec:
       url: https://huggingface.co/BreezeBlue/Breeze-TTS-2/blob/main/LICENSE
 
   accelerator:
-    # Sum rule: accelerator >= engine + llm-init (200m/256Mi req, 1/4Gi lim). On nvidia-gb10 the
-    # engine's memory request AND limit become the GPU quota (unified memory).
     - mode: nvidia
-      limitedCpu: "7"
-      requiredCpu: "700m"
+      limitedCpu: "10"
+      requiredCpu: "1"
       requiredDisk: 50Mi
       limitedDisk: 200Gi
-      limitedMemory: "20Gi"
-      requiredMemory: "4352Mi"
+      limitedMemory: "23Gi"
+      requiredMemory: "4640Mi"
       requiredGPUMemory: "12Gi"
       limitedGPUMemory: "12Gi"
     - mode: nvidia-gb10
-      limitedCpu: "7"
-      requiredCpu: "700m"
+      limitedCpu: "10"
+      requiredCpu: "1"
       requiredDisk: 50Mi
       limitedDisk: 200Gi
-      limitedMemory: "16Gi"
-      requiredMemory: "12544Mi"
+      limitedMemory: "19Gi"
+      requiredMemory: "12832Mi"
+    - mode: intel
+      limitedCpu: "10"
+      requiredCpu: "1"
+      requiredDisk: 50Mi
+      limitedDisk: 200Gi
+      limitedMemory: "39Gi"
+      requiredMemory: "6688Mi"
+    - mode: intel-gpu
+      limitedCpu: "10"
+      requiredCpu: "1"
+      requiredDisk: 50Mi
+      limitedDisk: 200Gi
+      limitedMemory: "23Gi"
+      requiredMemory: "4640Mi"
+      requiredGPUMemory: "12Gi"
+      limitedGPUMemory: "12Gi"
 
   supportArch:
     - amd64
@@ -112,6 +189,15 @@ options:
     - name: olares
       version: '>=1.12.7-0'
       type: system
+    - name: router
+      type: application
+      version: '>=1.0.0'
+middleware:
+  postgres:
+    username: audiobreezettsv3
+    databases:
+      - name: voice
+        distributed: false
 envs:
   - envName: MODEL_SOURCE
     required: true
@@ -154,27 +240,6 @@ envs:
     - title: TTS design (build a voice from a written description)
       value: tts_design
     description: "One 3B checkpoint covers all three. `tts` mounts list/speak; `tts_design` is advertised on the model card for `/v1/text-to-voice/*`; `tts_clone` mounts POST /v1/voices/add."
-  - envName: TTS_SPEED_MIN
-    required: true
-    type: string
-    editable: false
-    applyOnChange: false
-    default: "0.25"
-    description: "Minimum synthesis speed published in the model card."
-  - envName: TTS_SPEED_DEFAULT
-    required: true
-    type: string
-    editable: false
-    applyOnChange: false
-    default: "1.0"
-    description: "Normal synthesis speed published in the model card."
-  - envName: TTS_SPEED_MAX
-    required: true
-    type: string
-    editable: false
-    applyOnChange: false
-    default: "4.0"
-    description: "Maximum synthesis speed published in the model card."
   - envName: REQUIRED_GPU_MEMORY
     required: true
     type: string
@@ -206,6 +271,8 @@ envs:
     editable: false
     applyOnChange: false
     default: "16Gi"
+    description: "Engine container memory limit on CUDA and intel-gpu. nvidia-gb10
+      replaces it with the GPU quota. Intel integrated graphics uses a 32Gi limit."
   - envName: LOG_LEVEL
     required: false
     type: string
@@ -226,12 +293,14 @@ envs:
     type: string
     editable: true
     applyOnChange: true
+    description: "Engine image override. Left empty, nvidia and nvidia-gb10 use the CUDA image,
+      and intel and intel-gpu use the OpenVINO image. A custom image applies to every compute mode."
   - envName: ENGINE_ARGS
     required: false
     type: string
     editable: true
     applyOnChange: true
-    default: "--cfg-scale 1 --design-cfg 4 --ref-min-seconds 3 --ref-max-seconds 30 --ref-max-mb 5 --design-min-chars 3 --design-max-chars 500 --max-new-tokens 1500 --max-seq-len 2048"
+    default: "--cfg-scale 1 --design-cfg 4 --ref-min-seconds 3 --ref-max-seconds 30 --ref-max-mb 5 --design-min-chars 3 --design-max-chars 500 --max-new-tokens 1500 --max-seq-len 2048 --shared-voice-dir /data/shared-voices"
     description: "Engine-native flags (llm-init ENGINE_ARGS). Filling this replaces the whole
       string. --cfg-scale clone CFG (official 1). --design-cfg design/direction CFG (official 4).
       --ref-min-seconds / --ref-max-seconds / --ref-max-mb reject at /v1/voices/add (0 = off).
