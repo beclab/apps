@@ -84,7 +84,7 @@ spec:
               value: {{ .Values.postgres.databases.knowledge }}
       containers:
         - name: knowledge
-          image: "beclab/knowledge-base-api:v1.0.46"
+          image: "beclab/knowledge-base-api:v1.0.50"
           imagePullPolicy: IfNotPresent
           securityContext:
             runAsUser: 0
@@ -153,6 +153,10 @@ spec:
               value: /backup/
             - name: BACKUP_EXTERNAL_PATH
               value: /olares/rootfs/middleware-backup/pg_backup/
+            - name: FIRECRAWL_URL
+              value: {{ printf "https://717172b4.%s" .Values.user.zone | quote }}
+            - name: CRAWL4AI_URL
+              value: {{ printf "https://7c69bbe1.%s" .Values.user.zone | quote }}
           volumeMounts:
             - name: pgbackup
               mountPath: /backup
@@ -192,14 +196,18 @@ spec:
               memory: 6Gi
 
         - name: vectorcrawl
-          image: "beclab/vectorcrawl:v1.0.23"
+          image: "beclab/vectorcrawl:v1.0.29"
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
             runAsUser: 1000
           env:
+            - name: TRUST_OLARES_GATEWAY
+              value: "true"
             - name: LISTEN_ADDR
               value: 0.0.0.0:8080
+            - name: SHARED_API_ALLOW_NO_AUTH
+              value: "true"
             - name: K8S_NAMESPACE
               value: wisev3-shared
             - name: REDIS_PASSWORD
@@ -261,7 +269,7 @@ spec:
               memory: 2Gi
 
         - name: camoufox
-          image: beclab/camoufox:v1.0.1
+          image: beclab/camoufox:v1.0.3
           ports:
             - containerPort: 8191
               name: http
@@ -353,6 +361,24 @@ spec:
       targetPort: 3100
 
 ---
+# VectorCrawl shared REST + MCP: /v1/*, /v2/*, /adapters/* 
+# A ClusterIP Service forwards all paths; MCP needs no separate entrance.
+apiVersion: v1
+kind: Service
+metadata:
+  name: sharedentrances-vectorcrawl
+  namespace: {{ .Release.Namespace }}
+spec:
+  type: ClusterIP
+  selector:
+    app: knowledge
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: 8080
+
+---
 # v3 sharedentrance: cluster-internal canonical hop other v3 apps SHOULD
 # use to reach knowledge (port 80 -> knowledge-base-api 3010).
 # Kept separate from `rss-svc` so the legacy hostname keeps working
@@ -374,33 +400,7 @@ spec:
       port: 80
       targetPort: 3010
 
-{{- /*
-  Wise frontend — merged in from the former standalone `wisev3` app.
 
-  This app is now a single shared app (options.shared + spec.onlyAdmin): the
-  Olares Admin installs it once, the knowledge backend (above) and this Wise
-  frontend both run once in `{{ .Release.Namespace }}`, and the platform
-  registers the `wiseclient` entrance for every user (pointing at the same
-  shared frontend).
-
-  Files / download access: the frontend proxies its files (/api, /upload,
-  /videos) and download (/api/download|user|system|url) requests to the in-Pod
-  `provider-inject` openresty sidecar (see wise-nginx-configmap.yaml), which
-  forwards to the os-framework system providers:
-      files    -> files-provider-svc.os-framework:28080    (backend:files-provider)
-      download -> download-provider-svc.os-framework:28080  (backend:download-provider)
-  Per-user identity: this is a shared app, so presenting the app's own
-  `wise-provider` SA would collapse every caller to the install owner (Admin).
-  Instead the sidecar MINTS a per-user `user-backend` token from the
-  gateway-stamped X-Bfl-User and presents that, so the provider-proxy resolves
-  the real end user. wise-provider only needs `create serviceaccounts/token`;
-  the minted token's authorization comes from the per-user bindings in
-  system-server permission.yaml. SA and roles live in rbac.yaml.
-
-  Backend connectivity: the Wise frontend image (TermiPass
-  docker/wise/wise.conf) hardcodes the knowledge upstream FQDN; that wiring
-  is intentionally left as-is for now.
-*/ -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -433,7 +433,7 @@ spec:
       serviceAccountName: wise-provider
       containers:
         - name: frontend
-          image: "beclab/wise:v1.12.29"
+          image: "beclab/wise:v1.13.22"
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 80
