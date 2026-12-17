@@ -1,0 +1,267 @@
+{{- /* Qwen3-TTS: Base stays loaded. CustomVoice and VoiceDesign load for that call. Intel uses the OpenVINO image. */ -}}
+{{- $oe := .Values.olaresEnv | default dict -}}
+{{- $modelName := $oe.MODEL_NAME | default "" -}}
+{{- $modelSource := $oe.MODEL_SOURCE | default "" -}}
+{{- /* MODEL_SUPPORTS: bare capability names; llm-init and the engine both take supports_* keys. */ -}}
+{{- $supportsKeys := list -}}
+{{- range $tok := splitList "," ($oe.MODEL_SUPPORTS | default "tts,tts_clone,tts_design") -}}
+{{- $tok = trim $tok -}}
+{{- if $tok -}}
+{{- $supportsKeys = append $supportsKeys (ternary $tok (printf "supports_%s" $tok) (hasPrefix "supports_" $tok)) -}}
+{{- end -}}
+{{- end -}}
+{{- $supportsRaw := join "," $supportsKeys -}}
+{{- $enginePort := int ($oe.ENGINE_PORT | default "8000") -}}
+{{- $cpuRequest := trim ($oe.CPU_REQUEST | default "500m") -}}
+{{- $memRequest := trim ($oe.MEMORY_REQUEST | default "4Gi") -}}
+{{- $cpuLimit := trim ($oe.CPU_LIMIT | default "6") -}}
+{{- $memLimit := trim ($oe.MEMORY_LIMIT | default "20Gi") -}}
+{{- $gpuRaw := trim ($oe.REQUIRED_GPU_MEMORY | default "6Gi") -}}
+{{- $wantGpu := and (ne $gpuRaw "") (ne $gpuRaw "0") -}}
+{{- $gpuMiB := "" -}}
+{{- $gpuType := .Values.gpu | default "" -}}
+{{- if not $gpuType -}}
+{{- if .Values.GPU -}}{{- $gpuType = .Values.GPU.Type | default "nvidia" -}}{{- else -}}{{- $gpuType = "nvidia" -}}{{- end -}}
+{{- end -}}
+{{- $isIntel := or (eq $gpuType "intel") (eq $gpuType "intel-gpu") -}}
+{{- /* No manifest default: a filled ENGINE_IMAGE pins every mode to one image. */ -}}
+{{- $engineImage := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-qwen3voice-ov:v1.1.40-voice-permissions.1" "docker.io/beclab/audio-qwen3voice:v1.1.40-voice-permissions.1" $isIntel) -}}
+{{- /* Use the trusted launcher only with the packaged OpenVINO engine. Custom images keep their own user. */ -}}
+{{- $setupRenderGroups := and (eq $gpuType "intel") (regexMatch `^(docker\.io/)?beclab/audio-qwen3voice-ov([:@]|$)` $engineImage) -}}
+{{- if eq $gpuType "intel" -}}
+{{- /* iGPU: request 6Gi, limit 32Gi. OpenVINO compile plus a second checkpoint on a design call. */ -}}
+{{- $memRequest = "6Gi" -}}
+{{- $memLimit = "32Gi" -}}
+{{- else if eq $gpuType "intel-gpu" -}}
+{{- /* Arc: same 4Gi/20Gi as nvidia. 20Gi + llm-init 4Gi = limitedMemory 24Gi. */ -}}
+{{- $memLimit = "20Gi" -}}
+{{- end -}}
+{{- $unifiedMem := and $wantGpu (eq $gpuType "nvidia-gb10") -}}
+{{- if $wantGpu -}}
+{{- $gpuMiB = include "llmbase.gpuMiB" $gpuRaw -}}
+{{- if $unifiedMem -}}
+{{- $memRequest = printf "%sMi" $gpuMiB -}}
+{{- $memLimit = printf "%sMi" $gpuMiB -}}
+{{- end -}}
+{{- end -}}
+{{- $engineArgs := trim ($oe.ENGINE_ARGS | default "") -}}
+{{- if eq $engineArgs "" -}}
+{{- $engineArgs = "--max-seq-len 2048 --attn-implementation sdpa --ref-min-seconds 3 --ref-max-seconds 30 --ref-max-mb 5 --design-min-chars 3 --design-max-chars 500 --shared-voice-dir /data/shared-voices" -}}
+{{- end -}}
+{{- $modelSan := regexReplaceAll "[^a-z0-9]+" (lower $modelName) "-" | trimAll "-" -}}
+{{- $cname := printf "audio-%s" $modelSan | trunc 63 | trimSuffix "-" -}}
+{{- $hfEndpoint := $oe.HF_ENDPOINT | default "" -}}
+{{- $hfToken := $oe.HF_TOKEN | default "" -}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: '{{ .Release.Name }}'
+  namespace: '{{ .Release.Namespace }}'
+  labels:
+    io.kompose.service: audio-engine
+  annotations:
+    audio.bytetrade.io/model: "{{ $modelName }}"
+    audio.bytetrade.io/supports: "{{ $supportsRaw }}"
+{{- if or $isIntel $wantGpu }}
+    applications.app.bytetrade.io/gpu-inject: "{{ $cname }}"
+{{- end }}
+spec:
+  replicas: {{ .Values.workloads.audioqwen3voicev3.replicaCount }}
+  selector:
+    matchLabels:
+      io.kompose.service: audio-engine
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        io.kompose.network/chrome-default: "true"
+        io.kompose.service: audio-engine
+    spec:
+      restartPolicy: Always
+      securityContext:
+        runAsGroup: 1000
+      initContainers:
+        - name: repair-shared-voice-permissions
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+          command:
+            - sh
+            - -ec
+            - |
+              cd /data/shared-voices
+              # Use the same lock as the engine while repairing published voice cards.
+              if [ -L .voices.lock ] || { [ -e .voices.lock ] && [ ! -f .voices.lock ]; }; then
+                echo 'Invalid shared voice lock file' >&2
+                exit 1
+              fi
+              (
+                flock -x 9
+                chown -h 1000:1000 . .voices.lock
+                chmod g+rwxs .
+                chmod 0660 .voices.lock
+                for card in ./*; do
+                  [ "$card" != ./pending ] && [ -d "$card" ] && [ ! -L "$card" ] || continue
+                  [ -f "$card/meta.json" ] && [ ! -L "$card/meta.json" ] || continue
+                  chown -h 1000:1000 "$card"
+                  chmod g+rwxs "$card"
+                  for file in "$card/meta.json" "$card/prompt.wav" "$card/prompt.txt"; do
+                    [ -f "$file" ] && [ ! -L "$file" ] || continue
+                    [ "$(stat -c %h "$file")" -eq 1 ] || continue
+                    chown -h 1000:1000 "$file"
+                    chmod g+rw "$file"
+                  done
+                done
+              ) 9>>.voices.lock
+          volumeMounts:
+            - name: shared-voices
+              mountPath: /data/shared-voices
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+      volumes:
+        - name: hf-cache
+          hostPath:
+            path: "{{ .Values.userspace.appCommon }}/huggingface"
+            type: DirectoryOrCreate
+        - name: data
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/data"
+            type: DirectoryOrCreate
+        - name: voices
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/voices"
+            type: DirectoryOrCreate
+        - name: shared-voices
+          hostPath:
+            path: "{{ .Values.userspace.appCommon }}/tts/voices"
+            type: DirectoryOrCreate
+        - name: run-state
+          hostPath:
+            path: "{{ printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name }}"
+            type: DirectoryOrCreate
+        - name: wrappers
+          configMap:
+            name: audio-wrappers
+            defaultMode: 0555
+      containers:
+        - name: {{ $cname }}
+{{- if $setupRenderGroups }}
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["SETGID", "SETUID"]
+          command: ["/usr/bin/python3", "-IS", "/wrappers/intel-render-groups.py"]
+{{- else }}
+{{- if eq $gpuType "intel-gpu" }}
+          securityContext:
+            runAsUser: 0
+{{- end }}
+          command: ["/bin/sh", "/wrappers/qwen3voice.sh"]
+{{- end }}
+          image: "{{ $engineImage }}"
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: ENGINE_KIND
+              value: audio
+            - name: MODEL_NAME
+              value: "{{ $modelName }}"
+            - name: MODEL_SOURCE
+              value: "{{ $modelSource }}"
+            - name: MODEL_SUPPORTS
+              value: "{{ $supportsRaw }}"
+            - name: ENGINE_PORT
+              value: "{{ $enginePort }}"
+            - name: LOG_LEVEL
+              value: "{{ $oe.LOG_LEVEL | default "info" }}"
+            - name: WRAPPER_COMMON
+              value: /run/llm-init/wrappers/common.sh
+            - name: ENGINE_ARGS
+              value: {{ $engineArgs | quote }}
+            - name: OLARES_GPU_MODE
+              value: "{{ $gpuType }}"
+{{- if $wantGpu }}
+            - name: REQUIRED_GPU_MEMORY
+              value: "{{ $gpuRaw }}"
+{{- end }}
+            - name: LOGNAME
+              value: audio
+            - name: HOME
+              value: /tmp
+            - name: HF_HOME
+              value: /cache/hf
+            - name: HF_HUB_CACHE
+              value: /cache/hf/hub
+            - name: HUGGINGFACE_HUB_CACHE
+              value: /cache/hf/hub
+{{- if $hfEndpoint }}
+            - name: HF_ENDPOINT
+              value: "{{ $hfEndpoint }}"
+{{- end }}
+{{- if $hfToken }}
+            - name: HF_TOKEN
+              value: "{{ $hfToken }}"
+{{- end }}
+            - name: TZ
+              value: Etc/UTC
+            - name: PUID
+              value: "1000"
+            - name: PGID
+              value: "1000"
+{{- if $wantGpu }}
+            - name: GPU_CORE_UTILIZATION_POLICY
+              value: "{{ $oe.GPU_CORE_UTILIZATION_POLICY | default "disable" }}"
+{{- end }}
+          ports:
+            - name: http
+              containerPort: {{ $enginePort }}
+          # No readinessProbe: Ready at start so the app runs while the model downloads; llm-init gates /v1/*.
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /cache/hf/hub
+            - name: data
+              mountPath: /tmp
+            - name: voices
+              mountPath: /data/voices
+            - name: shared-voices
+              mountPath: /data/shared-voices
+            - name: run-state
+              mountPath: /run/llm-init
+              readOnly: true
+            - name: wrappers
+              mountPath: /wrappers
+              readOnly: true
+          resources:
+            requests:
+              cpu: "{{ $cpuRequest }}"
+              memory: "{{ $memRequest }}"
+{{- if and $wantGpu (not $unifiedMem) (not $isIntel) }}
+              nvidia.com/gpumem: {{ $gpuMiB }}
+{{- end }}
+            limits:
+              cpu: "{{ $cpuLimit }}"
+              memory: "{{ $memLimit }}"
+{{- if and $wantGpu (not $unifiedMem) (not $isIntel) }}
+              nvidia.com/gpumem: {{ $gpuMiB }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: audio-engine
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: audio-engine
+spec:
+  selector:
+    io.kompose.service: audio-engine
+  ports:
+    - name: http
+      port: {{ $enginePort }}
+      targetPort: {{ $enginePort }}
+  type: ClusterIP
