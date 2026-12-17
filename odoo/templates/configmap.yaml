@@ -14,9 +14,25 @@ data:
     db_name = {{ .Values.postgres.databases.odoo }}
     data_dir = /var/lib/odoo
     logfile = /var/log/odoo/odoo.log
-    email_from = "{{ .Values.olaresEnv.SMTP_EMAIL_FROM }}"
-    smtp_server = "{{ .Values.olaresEnv.SMTP_SERVER }}"
-    smtp_port = {{ .Values.olaresEnv.SMTP_PORT | default 465 | int }}
-    smtp_ssl = "{{ .Values.olaresEnv.SMTP_SSL }}"
-    smtp_user = "{{ .Values.olaresEnv.SMTP_USER }}"
-    smtp_password = "{{ .Values.olaresEnv.SMTP_PASSWORD }}"
+    {{- /* Odoo reads odoo.conf values verbatim, so they must not be quoted. */}}
+    {{- $env := .Values.olaresEnv | default dict }}
+    {{- $smtpServer := $env.SMTP_SERVER | default "" | toString | trim }}
+    {{- if $smtpServer }}
+    {{- $smtpPort := $env.SMTP_PORT | default 465 | int }}
+    {{- $smtpSSL := $env.SMTP_SSL | default "" | toString | trim | lower }}
+    smtp_server = {{ $smtpServer }}
+    smtp_port = {{ $smtpPort }}
+    {{- /* smtp_ssl only enables STARTTLS. Implicit SSL on port 465 needs an outgoing mail server configured in Odoo. */}}
+    smtp_ssl = {{ if and (ne $smtpPort 465) (or (eq $smtpPort 587) (eq $smtpSSL "true")) }}True{{ else }}False{{ end }}
+    {{- with $env.SMTP_USER }}
+    smtp_user = {{ . }}
+    {{- end }}
+    {{- with $env.SMTP_PASSWORD }}
+    smtp_password = {{ . }}
+    {{- end }}
+    {{- with $env.SMTP_EMAIL_FROM }}
+    email_from = {{ . }}
+    {{- /* Odoo rewrites other senders to "Name <email_from>", which SMTP providers require. */}}
+    from_filter = {{ . }}
+    {{- end }}
+    {{- end }}
