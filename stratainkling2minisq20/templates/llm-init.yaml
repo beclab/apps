@@ -1,7 +1,6 @@
 {{- $dom := .Values.domain | default dict -}}
 {{- $us := .Values.userspace | default dict -}}
 {{- $appCommon := $us.appCommon | default "/olares/common" -}}
-{{- $appCache := $us.appCache | default "/olares/cache" -}}
 {{- $strataclientDomainENV := split "," ($dom.strataclient | default "localhost") -}}
 {{- $strataclientDomain := index $strataclientDomainENV "_0" -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
@@ -70,65 +69,15 @@ spec:
           hostPath:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
-        - name: legacy-run-state
-          hostPath:
-            path: {{ printf "%s/%s" $appCache (include "strata.runStateSubpath" .) | quote }}
-            type: DirectoryOrCreate
-      initContainers:
-        - name: migrate-run-state
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -ec
-            - |
-              mkdir -p /run/llm-init
-              chown 1000:1000 /run/llm-init
-              if [ -f /run/llm-init/model-spec.json ]; then
-                exit 0
-              fi
-              if [ -f /legacy-run-state/model-spec.json ]; then
-                stage=/run/llm-init/.legacy-migration
-                mkdir -p "$stage"
-                cp -a /legacy-run-state/. "$stage/"
-                mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
-                cp -a "$stage/." /run/llm-init/
-                rm -rf "$stage"
-                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
-              fi
-          volumeMounts:
-            - {name: legacy-run-state, mountPath: /legacy-run-state, readOnly: true}
-            - {name: run-state, mountPath: /run/llm-init}
-          securityContext: {runAsUser: 0}
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -ec
-            - |
-              hub={{ include "strata.hfPath" . | quote }}
-              mkdir -p "$hub/.locks"
-              chown 1000:1000 "$hub" "$hub/.locks" /run/llm-init
-              # One folder per Hugging Face repository in MODEL_SOURCE: the model pack and the DFlash 2 drafter.
-              for name in models--strata-engine--Inkling-2-Mini-Strata models--strata-engine--Inkling-2-Mini-DFlash2; do
-                repo="$hub/$name"
-                mkdir -p "$hub/.locks/$name" "$repo/blobs" "$repo/refs" "$repo/snapshots"
-                chown 1000:1000 "$hub/.locks/$name" "$repo" "$repo/blobs" "$repo/refs" "$repo/snapshots"
-              done
-          volumeMounts:
-            - name: hf-cache
-              mountPath: {{ include "strata.hfPath" . }}
-            - name: run-state
-              mountPath: /run/llm-init
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
-          securityContext:
-            runAsUser: 0
       containers:
         - name: llm-init
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: {{ .Values.images.llmInit | quote }}
           imagePullPolicy: IfNotPresent
           env:
@@ -201,6 +150,16 @@ spec:
               mountPath: {{ include "strata.hfPath" . }}
             - name: run-state
               mountPath: /run/llm-init
+            # Olares prepares these fixed subpaths, including repository parents
+            # that the engine may have created while mounting its working directory.
+            - {name: hf-cache, mountPath: /prepare/locks, subPath: .locks}
+{{- range $repo := list "models--strata-engine--Inkling-2-Mini-Strata" "models--strata-engine--Inkling-2-Mini-DFlash2" }}
+            - {name: hf-cache, mountPath: /prepare/repos/{{ $repo }}, subPath: {{ $repo }}}
+            - {name: hf-cache, mountPath: /prepare/repo-locks/{{ $repo }}, subPath: .locks/{{ $repo }}}
+{{- range $dir := list "blobs" "refs" "snapshots" }}
+            - {name: hf-cache, mountPath: /prepare/{{ $dir }}/{{ $repo }}, subPath: {{ $repo }}/{{ $dir }}}
+{{- end }}
+{{- end }}
           resources:
             requests:
               cpu: 200m
