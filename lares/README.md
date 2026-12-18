@@ -2,7 +2,7 @@
 
 Chat on Olares, wired to Router.
 
-App version **v0.27.0** uses the `docker.io/beclab/lares:0.27.0` image.
+App version **v0.28.0** uses the `docker.io/beclab/lares:0.28.0` image.
 
 ## Chart ownership (test / public index)
 
