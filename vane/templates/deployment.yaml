@@ -44,7 +44,7 @@ data:
     API_KEY = ""
 
     [API_ENDPOINTS]
-    SEARXNG = "{{ .Values.olaresEnv.SEARXNG_API_URL | default "" }}"
+    SEARXNG = "{{ .Values.olaresEnv.SEARXNG_API_URL | default "http://127.0.0.1:8080" }}"
 
 ---
 apiVersion: apps/v1
@@ -67,131 +67,45 @@ spec:
         io.kompose.service: vane
     spec:
       initContainers:
-      - name: migrate-appcache-to-appdata-data
+      - name: prepare-legacy-files
         image: "docker.io/beclab/busybox:1.37"
-        imagePullPolicy: IfNotPresent
-        command: ["sh", "-c"]
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        command: ["sh", "-ec"]
         args:
           - |
-            set -e
-            SOURCE=/old-data
-            DEST=/new-data
-            MARKER="${DEST}/.migration_from_appcache_data_done"
-            if [ -f "$MARKER" ]; then echo "[migrate] marker present, skip."; exit 0; fi
-            if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_data_done$' || true)" ]; then
-              echo "[migrate] appData already has data, skip."
-              echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              exit 0
-            fi
-            if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-              echo "[migrate] copying appCache/data -> appData/data..."
-              cp -a "$SOURCE"/. "$DEST"/
-              echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              echo "[migrate] done; legacy appCache left intact for rollback."
-            else
-              echo "[migrate] no legacy data, fresh install."
-              echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-            fi
+            # Previous versions wrote configuration, database and upload files as root.
+            # Replace only read-only regular files with a private, byte-verified copy.
+            for file in /data/* /uploads/* /indexed/uploaded_files.json; do
+              [ -f "$file" ] && [ ! -L "$file" ] && [ ! -w "$file" ] || continue
+              next=$(mktemp "${file%/*}/.vane-file.XXXXXX")
+              trap 'rm -f "$next"' EXIT
+              cat "$file" > "$next"
+              cmp -s "$file" "$next"
+              mv -f "$next" "$file"
+              trap - EXIT
+            done
         volumeMounts:
-        - name: appcache-legacy
-          mountPath: /old-data
-          readOnly: true
-        - name: appcache
-          mountPath: /new-data
-      - name: migrate-appcache-to-appdata-uploads
-        image: "docker.io/beclab/busybox:1.37"
-        imagePullPolicy: IfNotPresent
-        command: ["sh", "-c"]
-        args:
-          - |
-            set -e
-            SOURCE=/old-data
-            DEST=/new-data
-            MARKER="${DEST}/.migration_from_appcache_uploads_done"
-            if [ -f "$MARKER" ]; then echo "[migrate] marker present, skip."; exit 0; fi
-            if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_uploads_done$' || true)" ]; then
-              echo "[migrate] appData already has data, skip."
-              echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              exit 0
-            fi
-            if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-              echo "[migrate] copying appCache/uploads -> appData/uploads..."
-              cp -a "$SOURCE"/. "$DEST"/
-              echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              echo "[migrate] done; legacy appCache left intact for rollback."
-            else
-              echo "[migrate] no legacy data, fresh install."
-              echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-            fi
-        volumeMounts:
-        - name: appuploads-legacy
-          mountPath: /old-data
-          readOnly: true
+        - name: app-data
+          mountPath: /data
         - name: appuploads
-          mountPath: /new-data
-      - name: migrate-appcache-to-appdata-config
-        image: "docker.io/beclab/busybox:1.37"
-        imagePullPolicy: IfNotPresent
-        command: ["sh", "-c"]
-        args:
-          - |
-            set -e
-            SOURCE=/old-data
-            DEST=/new-data
-            MARKER="${DEST}/.migration_from_appcache_config_done"
-            if [ -f "$MARKER" ]; then echo "[migrate] marker present, skip."; exit 0; fi
-            if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_config_done$' || true)" ]; then
-              echo "[migrate] appData already has data, skip."
-              echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              exit 0
-            fi
-            if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-              echo "[migrate] copying appCache/config -> appData/config..."
-              cp -a "$SOURCE"/. "$DEST"/
-              echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              echo "[migrate] done; legacy appCache left intact for rollback."
-            else
-              echo "[migrate] no legacy data, fresh install."
-              echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-            fi
-        volumeMounts:
-        - name: appconfig-legacy
-          mountPath: /old-data
-          readOnly: true
-        - name: appconfig
-          mountPath: /new-data
-      - name: migrate-appcache-to-appdata-root
-        image: "docker.io/beclab/busybox:1.37"
-        imagePullPolicy: IfNotPresent
-        command: ["sh", "-c"]
-        args:
-          - |
-            set -e
-            SOURCE=/old-data
-            DEST=/new-data
-            MARKER="${DEST}/.migration_from_appcache_root_done"
-            if [ -f "$MARKER" ]; then echo "[migrate] marker present, skip."; exit 0; fi
-            if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_root_done$' || true)" ]; then
-              echo "[migrate] appData already has data, skip."
-              echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              exit 0
-            fi
-            if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-              echo "[migrate] copying appCache/root -> appData/root..."
-              cp -a "$SOURCE"/. "$DEST"/
-              echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              echo "[migrate] done; legacy appCache left intact for rollback."
-            else
-              echo "[migrate] no legacy data, fresh install."
-              echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-            fi
-        volumeMounts:
-        - name: app-cache-root-legacy
-          mountPath: /old-data
-          readOnly: true
-        - name: app-cache-root
-          mountPath: /new-data
+          mountPath: /uploads
+        - name: app-data
+          mountPath: /indexed
+          subPath: uploads
       - name: getconfigfile
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: "docker.io/itzcrazykns1337/vane:v1.12.2"
         imagePullPolicy: IfNotPresent
         command: ["node", "-e"]
@@ -200,6 +114,10 @@ spec:
             const fs = require('fs');
             const cfgPath = '/home/vane/config.toml';
             const tplPath = '/home/vane-config/config.toml';
+            // Earlier releases could leave an empty directory at the file path.
+            if (fs.lstatSync(cfgPath, { throwIfNoEntry: false })?.isDirectory()) {
+              fs.rmdirSync(cfgPath);
+            }
             if (!fs.existsSync(cfgPath)) {
               fs.copyFileSync(tplPath, cfgPath);
             }
@@ -225,7 +143,10 @@ spec:
                 t = t.replace(re, '$1"' + escaped + '"');
               }
             }
-            fs.writeFileSync(cfgPath, t);
+            // Replace the file in the writable parent even if the old file is owned by root.
+            const nextPath = cfgPath + '.tmp-' + require('crypto').randomUUID();
+            fs.writeFileSync(nextPath, t, { flag: 'wx', mode: 0o600 });
+            fs.renameSync(nextPath, cfgPath);
         env:
         - name: OPENAI_APIKEY
           valueFrom:
@@ -263,34 +184,33 @@ spec:
         - mountPath: /home/vane-config/config.toml
           name: config
           subPath: config.toml
-      - name: init-chmod-data
-        image: "docker.io/beclab/aboveos-busybox:1.37.0"
-        command:
-          - sh
-          - '-c'
-          - |
-            chown -R 1000:1000 /app-cache-root
-        resources:
-          limits:
-            cpu: 100m
-            memory: 64Mi
-          requests:
-            cpu: 10m
-            memory: 16Mi
-        volumeMounts:
-          - name:  app-cache-root
-            mountPath: /app-cache-root
-        terminationMessagePath: /dev/termination-log
-        terminationMessagePolicy: File
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          runAsUser: 0
       containers:
       - name: vane
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: "docker.io/itzcrazykns1337/vane:v1.12.2"
+        command: ["sh", "-ec"]
+        args:
+          - |
+            cd /usr/local/searxng/searxng-src
+            export SEARXNG_SETTINGS_PATH=/etc/searxng/settings.yml
+            export FLASK_APP=searx/webapp.py
+            /usr/local/searxng/searx-pyenv/bin/python -m flask run --host=0.0.0.0 --port=8080 &
+            cd /home/vane
+            exec node server.js
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 3000
+          periodSeconds: 5
         env:
         - name: SEARXNG_API_URL
-          value: {{ .Values.olaresEnv.SEARXNG_API_URL | default "" | quote }}
+          value: {{ .Values.olaresEnv.SEARXNG_API_URL | default "http://127.0.0.1:8080" | quote }}
         - name: OLLAMA_API_URL
           value: {{ .Values.olaresEnv.OLLAMA_BASE_URL | default "" | quote }}
         - name: LLM_PROVIDER
@@ -324,46 +244,34 @@ spec:
             cpu: 50m
             memory: 8Mi
         volumeMounts:
+        # Transformers.js caches local embedding models beside its package.
+        - name: app-data
+          mountPath: /home/vane/node_modules/@huggingface/transformers/.cache
+          subPath: transformers-cache
+        - mountPath: /etc/searxng/settings.yml
+          name: search-settings
+          subPath: settings.yml
+          readOnly: true
         - mountPath: /home/vane/data
-          name: appcache
+          name: app-data
         - mountPath: /home/vane/uploads
           name: appuploads
-        - mountPath: /home/vane/config.toml
-          name: appconfig
-          subPath: config.toml        
       volumes:
+      - name: search-settings
+        secret:
+          secretName: {{ .Release.Name }}-search-settings
       - hostPath:
           path: '{{ .Values.userspace.appData }}/data'
           type: DirectoryOrCreate
-        name: appcache
-      - hostPath:
-          path: '{{ .Values.userspace.appCache }}/data'
-          type: DirectoryOrCreate
-        name: appcache-legacy
+        name: app-data
       - hostPath:
           path: '{{ .Values.userspace.appData }}/uploads'
           type: DirectoryOrCreate
         name: appuploads
       - hostPath:
-          path: '{{ .Values.userspace.appCache }}/uploads'
-          type: DirectoryOrCreate
-        name: appuploads-legacy
-      - hostPath:
           path: '{{ .Values.userspace.appData }}/config'
           type: DirectoryOrCreate
         name: appconfig
-      - hostPath:
-          path: '{{ .Values.userspace.appCache }}/config'
-          type: DirectoryOrCreate
-        name: appconfig-legacy
-      - hostPath:
-          path: '{{ .Values.userspace.appData }}'
-          type: DirectoryOrCreate
-        name: app-cache-root
-      - hostPath:
-          path: '{{ .Values.userspace.appCache }}'
-          type: DirectoryOrCreate
-        name: app-cache-root-legacy
       - name: config
         configMap:
           name: app-config
