@@ -1,7 +1,9 @@
-# Engine wrapper mounted into the vLLM container at /llm-init/wrappers. Helpers
-# inlined from llm-init v1.1.0 common.sh + vllm.sh (single engine). llm-init
-# downloads the model and writes model_download_finish under /run/llm-init;
-# the wrapper waits on it, then loads --model from MODEL_NAME (owner/repo).
+# Engine wrapper mounted into the vLLM container at /llm-init/wrappers. Sources
+# the helpers llm-init publishes into RUN_DIR and runs vLLM under
+# supervise_engine, so Model Console can relaunch the engine with updated
+# model-card engine_args without restarting the Pod. llm-init downloads the
+# model and writes model_download_finish under /run/llm-init; the wrapper waits
+# on it, then loads --model from MODEL_NAME (owner/repo).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -53,17 +55,33 @@ data:
     set -eu
 
     ENGINE=vllm
-    SENTINEL=${SENTINEL:-/run/llm-init/model_download_finish}
-    WAIT_INTERVAL=${WAIT_INTERVAL:-5}
-    WAIT_TIMEOUT=${WAIT_TIMEOUT:-3600}
-    log() { printf '[wrapper-%s] %s\n' "$ENGINE" "$*"; }
+    # Source the shared helpers llm-init publishes into RUN_DIR. That copy can
+    # arrive late - the two containers are separate Deployments with no ordering
+    # between them - so waiting here is the normal path.
+    WRAPPER_COMMON=${WRAPPER_COMMON:-"$(dirname "$0")/common.sh"}
+    # Shared storage can briefly report a file that cannot yet be opened.
+    _common_copy=$(mktemp "${TMPDIR:-/tmp}/vllm-common.XXXXXX")
+    _wc=0
+    while ! cp "$WRAPPER_COMMON" "$_common_copy" 2>/dev/null; do
+        if [ "$_wc" -ge "${WRAPPER_COMMON_WAIT:-3600}" ]; then
+            rm -f "$_common_copy"
+            printf '[wrapper] %s could not be read\n' "$WRAPPER_COMMON" >&2
+            exit 1
+        fi
+        printf '[wrapper] waiting for %s (elapsed=%ss)\n' "$WRAPPER_COMMON" "$_wc"
+        sleep 5
+        _wc=$((_wc + 5))
+    done
+    . "$_common_copy"
+    rm -f "$_common_copy"
+    unset _wc _common_copy
 
     # DGX Spark (GB10 unified memory): disable vLLM's UMA free-memory override so
     # cudaMemGetInfo is used (legacy charts cleared shared_sysmem_device_mem_sms;
     # v0.20+ uses is_integrated_gpu instead).
     patch_spark_mem_utils() {
         [ "${VLLM_PATCH_SPARK_MEM_UTILS:-}" = "true" ] || return 0
-        _MEM_UTILS="/usr/local/lib/python3.12/dist-packages/vllm/utils/mem_utils.py"
+        _MEM_UTILS=$(python3 -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("vllm").origin).parent / "utils/mem_utils.py")')
         if [ ! -f "$_MEM_UTILS" ]; then
             log "WARN: $_MEM_UTILS missing, Spark mem_utils patch skipped"
             return 0
@@ -79,6 +97,10 @@ data:
             else
                 log "WARN: Spark mem_utils patch failed (shared_sysmem_device_mem_sms unchanged)"
             fi
+        elif grep -Fq 'if current_platform.is_integrated_gpu(index) and not (' "$_MEM_UTILS"; then
+            # Keep the CUDA free-memory result in v0.35's device_memory_info.
+            sed -i '/^def device_memory_info(/,/^    return free_memory, total_memory/s/^        free_memory = psutil\.virtual_memory()\.available$/        pass  # spark-patched/' "$_MEM_UTILS"
+            grep -q 'spark-patched' "$_MEM_UTILS" || { log "Spark memory patch failed"; return 1; }
         elif grep -q 'is_integrated_gpu(device.index)' "$_MEM_UTILS"; then
             sed -i 's/if current_platform.is_integrated_gpu(device.index):/if False:  # spark-patched/' "$_MEM_UTILS"
             if grep -q 'spark-patched' "$_MEM_UTILS"; then
@@ -130,18 +152,8 @@ data:
         esac
     }
 
-    # Block until the sentinel appears (or WAIT_TIMEOUT elapses).
-    elapsed=0
-    while [ ! -f "$SENTINEL" ]; do
-        if [ "$elapsed" -ge "$WAIT_TIMEOUT" ]; then
-            log "timed out after ${WAIT_TIMEOUT}s waiting for $SENTINEL"
-            exit 1
-        fi
-        log "waiting for $SENTINEL (elapsed=${elapsed}s)"
-        sleep "$WAIT_INTERVAL"
-        elapsed=$((elapsed + WAIT_INTERVAL))
-    done
-    log "sentinel $SENTINEL found after ${elapsed}s"
+    wait_for_sentinel
+    wait_for_engine_args_handoff
 
     if ! looks_like_hf_repo_id "${MODEL_NAME:-}"; then
         log "MODEL_NAME must be owner/repo for --model (got ${MODEL_NAME:-<empty>})"
@@ -150,20 +162,24 @@ data:
 
     patch_spark_mem_utils
 
-    # Olares env field is ENGINE_ARGS; value must be flags only (not "ENGINE_ARGS=...").
-    case "${ENGINE_ARGS:-}" in
-        ENGINE_ARGS=*) ENGINE_ARGS=${ENGINE_ARGS#ENGINE_ARGS=} ;;
-    esac
+    run_vllm() {
+        load_engine_args_from_handoff
+        # Olares env field is ENGINE_ARGS; value must be flags only (not "ENGINE_ARGS=...").
+        case "${ENGINE_ARGS:-}" in
+            ENGINE_ARGS=*) ENGINE_ARGS=${ENGINE_ARGS#ENGINE_ARGS=} ;;
+        esac
+        # Re-tuned on every launch: the card's engine_args may set a different
+        # --gpu-memory-utilization than the one this pod can actually afford.
+        spark_tune_gpu_memory_utilization
+        log "starting vLLM with model=$MODEL_NAME args=${ENGINE_ARGS:-<empty>}"
+        # shellcheck disable=SC2086  # intentional word-splitting of ENGINE_ARGS
+        exec python3 -m vllm.entrypoints.openai.api_server \
+            --model "$MODEL_NAME" \
+            --served-model-name "$MODEL_NAME" \
+            --host 0.0.0.0 \
+            --port "${VLLM_PORT:-8000}" \
+            ${ENGINE_ARGS:-} \
+            "$@"
+    }
 
-    spark_tune_gpu_memory_utilization
-
-    log "starting vLLM with model=$MODEL_NAME args=${ENGINE_ARGS:-<empty>}"
-
-    # shellcheck disable=SC2086  # intentional word-splitting of ENGINE_ARGS
-    exec python3 -m vllm.entrypoints.openai.api_server \
-        --model "$MODEL_NAME" \
-        --served-model-name "$MODEL_NAME" \
-        --host 0.0.0.0 \
-        --port "${VLLM_PORT:-8000}" \
-        ${ENGINE_ARGS:-} \
-        "$@"
+    supervise_engine run_vllm "$@"
