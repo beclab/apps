@@ -171,6 +171,7 @@
       "nvfp4" (list "NVFP4" "NVFP4-NVIDIA" "NVFP4-QAD")
       "qwen4-35b-a3b" (list "Compact" "Balanced" "Ultra"
           "UD-Q4_K_XL" "UD-Q4_K_M" "UD-IQ4_XS" "UD-IQ3_XXS" "UD-Q5_K_XL" "UD-Q6_K_XL" "UD-Q8_K_XL" "GSQ-RCO-IQ2_S" "GSQ-RCO-IQ3_XXS" "GSQ-RCO-IQ3_S"
+          "GSQ-RCO-Q3_K_XXS" "GSQ-RCO-Q3_K" "GSQ-RCO-Q3_K_XL" "GSQ-RCO-Q4_K_S"
           "GSQ-RCO-IQ2_S-abliterated" "GSQ-RCO-IQ3_XXS-abliterated"
           "UkisAI-GSQ-RCO-IQ2_S" "UkisAI-GSQ-RCO-IQ3_XXS" "UkisAI-GSQ-RCO-IQ3_S")
       "ling-3.2-air" (list "SQ-96")
