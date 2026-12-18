@@ -23,9 +23,14 @@ truncatable down to 128 dimensions, 8,192-token context) — on ONNX Runtime.
 | Mode | Docker image |
 |------|--------------|
 | `cpu` | `docker.io/beclab/embed-server:4e80c4e-onnx-cpu` (amd64/arm64) |
+| `nvidia` | `docker.io/beclab/embed-server:fcc4400-onnx-cuda13` (amd64/arm64) |
 
-CPU-only for now: the pinned engine revision publishes ONNX CPU images only. GPU (CUDA) and OpenVINO (intel)
-variants are intentionally omitted until engine builds exist for this revision.
+Engine revisions differ per mode: CPU serves from `4e80c4e`, NVIDIA (CUDA) from `fcc4400`. Neither revision
+publishes OpenVINO (intel) or gb10 variants, so those modes are intentionally omitted.
+
+GPU benchmarks (RTX 5090, q8): single-text requests average 5.5 ms on CUDA vs 95.2 ms on CPU, with
+identical vectors (cosine 1.000000). TimeSlice GPU sharing with chat models is safe: embedding degrades
+to ~35 ms under concurrent generation while chat latency is unaffected.
 
 ## Model source (llm-init)
 

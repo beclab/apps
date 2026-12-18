@@ -1,0 +1,1 @@
+Documentation-only update: the fullDescription (all seven locales) now notes that the app was built and tested on the Olares One. No chart, template, or functional changes. Version bumped to 0.0.13 with a matching translated upgradeDescription.
