@@ -28,6 +28,13 @@ spec:
     spec:
       initContainers:
       - name: wait-for-postgres
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: "docker.io/beclab/wait-for:0.1.0"
         args:
           - '-it'
@@ -38,6 +45,13 @@ spec:
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
       - name: wait-for-redis
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         image: "docker.io/beclab/wait-for:0.1.0"
         args:
           - '-it'
@@ -47,24 +61,71 @@ spec:
         terminationMessagePath: /dev/termination-log
         terminationMessagePolicy: File
         imagePullPolicy: IfNotPresent
-      - name: init-chmod-data
-        image: "docker.io/beclab/aboveos-busybox:1.37.0"
-        imagePullPolicy: IfNotPresent
-        command:
-          - sh
-          - '-c'
-          - |
-            chown -R 1000:1000 /app-cache-root
-        resources: {}
-        volumeMounts:
-          - name: app-cache-root
-            mountPath: /app-cache-root
-        terminationMessagePath: /dev/termination-log
-        terminationMessagePolicy: File
+      - name: migrate-workspace-blobs
+        image: "docker.io/beclab/busybox:1.37"
         securityContext:
-          runAsUser: 0
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        command: ["sh", "-ec"]
+        args:
+          - |
+            cd /storage/blobs
+            archive=/storage/.workspace-permission-migration
+            [ ! -L "$archive" ] || exit 1
+            # Recreate strategy keeps the server offline during both renames.
+            # Finish an interrupted switch before scanning current workspaces.
+            for original in .workspace-original-*; do
+              [ -d "$original" ] || continue
+              [ ! -L "$original" ] || exit 1
+              workspace=${original#.workspace-original-}
+              case "$workspace" in ""|*[!a-zA-Z0-9_-]*) exit 1 ;; esac
+              [ ! -L "$workspace" ] && [ ! -L "$archive/$workspace.ready" ] || exit 1
+              if [ ! -e "$workspace" ]; then
+                mv "$archive/$workspace.ready" "$workspace"
+              fi
+            done
+            for workspace in *; do
+              [ -d "$workspace" ] && [ ! -L "$workspace" ] || continue
+              [ ! -w "$workspace" ] || continue
+              case "$workspace" in
+                *[!a-zA-Z0-9_-]*) echo "Unexpected workspace directory" >&2; exit 1 ;;
+              esac
+              mkdir -p "$archive"
+              [ ! -e ".workspace-original-$workspace" ]
+              [ ! -L "$archive/$workspace.ready" ] || exit 1
+              if [ ! -d "$archive/$workspace.ready" ]; then
+                stage=$(mktemp -d "$archive/$workspace.copy.XXXXXX")
+                trap 'rm -rf "$stage"' EXIT
+                cp -RP "$workspace/." "$stage/"
+                find "$stage" -type d -exec chmod u+rwx {} +
+                find "$stage" -type f -exec chmod u+rw {} +
+                mv "$stage" "$archive/$workspace.ready"
+                trap - EXIT
+              fi
+              mv "$workspace" ".workspace-original-$workspace"
+              mv "$archive/$workspace.ready" "$workspace"
+            done
+        volumeMounts:
+        - name: blob
+          mountPath: /storage
+        - name: blob
+          mountPath: /prepared-blobs
+          subPath: blobs
       containers:
-      - env:
+      - securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        env:
+        - name: HOME
+          value: /home/node
         - name: PGID
           value: "1000"
         - name: PUID
@@ -72,7 +133,7 @@ spec:
         - name: TZ
           value: Etc/UTC
         - name: AFFINE_CONFIG_PATH
-          value: "/root/.affine/config"
+          value: "/home/node/.affine/config"
         - name: REDIS_SERVER_HOST
           value: "redis-svc"
         - name: DATABASE_URL
@@ -85,9 +146,9 @@ spec:
         - name: AFFINE_SERVER_HOST
           value: '{{$affineDomain}}'
         - name: AFFINE_SERVER_HTTPS
-          value: 'false'
-        - name: AFFINE_INDEXER_ENABLED
           value: 'true'
+        - name: AFFINE_INDEXER_ENABLED
+          value: 'false'
         - name: PORT
           value: '3010'
         image: "beclab/toeverything-affine:0.27.4"
@@ -104,9 +165,11 @@ spec:
             cpu: 100m
             memory: 1Gi
         volumeMounts:
-        - mountPath: /root/.affine/config
+        - mountPath: /app/src
+          name: graphql-schema
+        - mountPath: /home/node/.affine/config
           name: config
-        - mountPath: /root/.affine/storage
+        - mountPath: /home/node/.affine/storage
           name: blob
         - mountPath: /userdata
           name: userdata
@@ -128,6 +191,8 @@ spec:
           failureThreshold: 3
       restartPolicy: Always
       volumes:
+      - name: graphql-schema
+        emptyDir: {}
       - hostPath:
           {{- if .Values.sysVersion }}
             {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
@@ -152,18 +217,6 @@ spec:
           {{- end }}
           type: DirectoryOrCreate
         name: blob
-      - hostPath:
-          {{- if .Values.sysVersion }}
-            {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-          path: '{{ .Values.userspace.appData }}'
-            {{- else }}
-          path: '{{ .Values.userspace.appData }}/affine'
-            {{- end }}
-          {{- else }}
-          path: '{{ .Values.userspace.appData }}/affine'
-          {{- end }}
-          type: DirectoryOrCreate
-        name: app-cache-root
       - hostPath:
           path: '{{ .Values.userspace.userData }}'
           type: DirectoryOrCreate
