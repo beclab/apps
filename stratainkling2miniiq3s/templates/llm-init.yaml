@@ -1,7 +1,6 @@
 {{- $dom := .Values.domain | default dict -}}
 {{- $us := .Values.userspace | default dict -}}
 {{- $appCommon := $us.appCommon | default "/olares/common" -}}
-{{- $appCache := $us.appCache | default "/olares/cache" -}}
 {{- $strataclientDomainENV := split "," ($dom.strataclient | default "localhost") -}}
 {{- $strataclientDomain := index $strataclientDomainENV "_0" -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
@@ -11,6 +10,7 @@
 {{- $supportsGroups := dict
       "vision" "supports_vision"
       "tools" "supports_function_calling,supports_parallel_function_calling,supports_tool_choice"
+      "thinking" "supports_reasoning,supports_reasoning_effort"
       "none" ""
       "embedding" "" -}}
 {{- $modelSupports := $oe.MODEL_SUPPORTS | default "" -}}
@@ -69,65 +69,73 @@ spec:
           hostPath:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
-        - name: legacy-run-state
-          hostPath:
-            path: {{ printf "%s/%s" $appCache (include "strata.runStateSubpath" .) | quote }}
-            type: DirectoryOrCreate
       initContainers:
-        - name: migrate-run-state
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -ec
-            - |
-              mkdir -p /run/llm-init
-              chown 1000:1000 /run/llm-init
-              if [ -f /run/llm-init/model-spec.json ]; then
-                exit 0
-              fi
-              if [ -f /legacy-run-state/model-spec.json ]; then
-                stage=/run/llm-init/.legacy-migration
-                mkdir -p "$stage"
-                cp -a /legacy-run-state/. "$stage/"
-                mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
-                cp -a "$stage/." /run/llm-init/
-                rm -rf "$stage"
-                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
-              fi
-          volumeMounts:
-            - {name: legacy-run-state, mountPath: /legacy-run-state, readOnly: true}
-            - {name: run-state, mountPath: /run/llm-init}
-          securityContext: {runAsUser: 0}
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -ec
-            - |
-              hub={{ include "strata.hfPath" . | quote }}
-              mkdir -p "$hub/.locks"
-              chown 1000:1000 "$hub" "$hub/.locks" /run/llm-init
-              # One folder per Hugging Face repository in MODEL_SOURCE: the GGUF, the tokenizer files and the DFlash 2 drafter.
-              for name in models--ISTA-DASLab--Inkling-2-Mini-GSQ-RCO-GGUF models--strata-engine--Inkling-2-Mini-Strata models--strata-engine--Inkling-2-Mini-DFlash2; do
-                repo="$hub/$name"
-                mkdir -p "$hub/.locks/$name" "$repo/blobs" "$repo/refs" "$repo/snapshots"
-                chown 1000:1000 "$hub/.locks/$name" "$repo" "$repo/blobs" "$repo/refs" "$repo/snapshots"
-              done
-          volumeMounts:
-            - name: hf-cache
-              mountPath: {{ include "strata.hfPath" . }}
-            - name: run-state
-              mountPath: /run/llm-init
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
+        - name: update-model-card
+          image: {{ .Values.images.llmInit | quote }}
           securityContext:
-            runAsUser: 0
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["python3", "-I", "-c"]
+          args:
+            - |
+              import json
+              import os
+              import tempfile
+              from pathlib import Path
+
+              root = Path('/run/llm-init')
+              card = root / 'model-spec.json'
+              marker = root / '.model-spec-reseeded'
+              if marker.exists():
+                  raise SystemExit(0)
+              try:
+                  with os.fdopen(os.open(card, os.O_RDONLY | os.O_NOFOLLOW), 'rb') as source:
+                      spec = json.load(source)
+              except FileNotFoundError:
+                  # No saved settings. Let llm-init create the card from the current chart.
+                  raise SystemExit(0)
+
+              if not isinstance(spec, dict) or not spec.get('name'):
+                  raise SystemExit('Invalid model card. Restore the original before restarting.')
+              supports = spec.get('supports') or {}
+              rules = spec.get('parameter_rules') or []
+              if not isinstance(supports, dict) or not isinstance(rules, list):
+                  raise SystemExit('Invalid model capabilities. Original card kept.')
+              if 'supports_reasoning_effort' in supports or any(rule.get('name') == 'reasoning_effort' for rule in rules):
+                  raise SystemExit(0)
+              if supports.get('supports_reasoning') is False:
+                  raise SystemExit(0)
+              supports.update(supports_reasoning=True, supports_reasoning_effort=True)
+              rules.append(dict(name='reasoning_effort', type='string', default='high',
+                                options='none minimal low medium high xhigh max'.split()))
+              spec.update(supports=supports, parameter_rules=rules)
+              with tempfile.NamedTemporaryFile('w', dir=root, delete=False) as tmp:
+                  try:
+                      json.dump(spec, tmp, ensure_ascii=False, indent=2)
+                      tmp.flush()
+                      os.fsync(tmp.fileno())
+                      os.replace(tmp.name, card)
+                  finally:
+                      Path(tmp.name).unlink(missing_ok=True)
+              print('Added reasoning effort to the saved model card.')
+          volumeMounts:
+            - {name: run-state, mountPath: /run/llm-init}
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 128Mi}
       containers:
         - name: llm-init
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: {{ .Values.images.llmInit | quote }}
           imagePullPolicy: IfNotPresent
           env:
@@ -144,6 +152,14 @@ spec:
 {{- if $modelSupports }}
             - name: MODEL_SUPPORTS
               value: "{{ $modelSupports }}"
+{{- end }}
+{{- with $oe.MODEL_REASONING_EFFORT }}
+            - name: MODEL_REASONING_EFFORT
+              value: {{ . | quote }}
+{{- end }}
+{{- with $oe.MODEL_REASONING_EFFORT_DEFAULT }}
+            - name: MODEL_REASONING_EFFORT_DEFAULT
+              value: {{ . | quote }}
 {{- end }}
             - name: ENGINE_ARGS
               value: {{ $engineArgs | quote }}
@@ -192,6 +208,16 @@ spec:
               mountPath: {{ include "strata.hfPath" . }}
             - name: run-state
               mountPath: /run/llm-init
+            # Olares prepares these fixed subpaths, including repository parents
+            # that the engine may have created while mounting its working directory.
+            - {name: hf-cache, mountPath: /prepare/locks, subPath: .locks}
+{{- range $repo := list "models--ISTA-DASLab--Inkling-2-Mini-GSQ-RCO-GGUF" "models--strata-engine--Inkling-2-Mini-Strata" "models--strata-engine--Inkling-2-Mini-DFlash2" }}
+            - {name: hf-cache, mountPath: /prepare/repos/{{ $repo }}, subPath: {{ $repo }}}
+            - {name: hf-cache, mountPath: /prepare/repo-locks/{{ $repo }}, subPath: .locks/{{ $repo }}}
+{{- range $dir := list "blobs" "refs" "snapshots" }}
+            - {name: hf-cache, mountPath: /prepare/{{ $dir }}/{{ $repo }}, subPath: {{ $repo }}/{{ $dir }}}
+{{- end }}
+{{- end }}
           resources:
             requests:
               cpu: 200m
