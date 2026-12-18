@@ -1,0 +1,45 @@
+metadata:
+  description: "インストール時に環境変数を設定し、SGLang で使用する Hugging Face の Safetensors 形式のモデルを選択します。"
+  title: SGLang エンジンベース
+
+spec:
+  upgradeDescription: |
+    NVIDIA CUDA 13 イメージ `lmsysorg/sglang:v1.0.0` を使用し、SGLang を v0.5.23 から v1.0.0 に更新します。Kimi-K3.1-Pro と Nemotron-3-Embed に対応し、一部のパーサーでストリーミング中にツール呼び出しが欠落したり結合されたりする問題を修正しました。
+
+    更新前にカスタム `ENGINE_ARGS` を確認してください。0.5 系で廃止されたオプションがあると起動に失敗する場合があります。`--disable-cuda-graph` は `--disable-decode-cuda-graph --disable-prefill-cuda-graph` に、`--tool-call-parser` の `qwen25` は `qwen` に、`glm45` は `glm` に変更してください。LoRA アダプターの読み込みなどの管理操作には専用の管理 API キーが必要です。 [リリースノート](https://github.com/sgl-project/sglang/releases/tag/v1.0.0#upgrading-from-05)
+
+    モデルコンソール（llm-init）を v1.5.0 から v1.7.29 に更新します。アップグレード時に既存のコンソール設定と実行状態を `appCommon/llm-init-run/<release>` にコピーします。ダウンロード済みのモデルは引き続き `appCommon/huggingface` に保存されます。
+
+  fullDescription: |
+    **重要なお知らせ**
+    このアプリはテンプレートであり、単体では使えません。下の環境変数を設定して特定モデルを接続してください。
+
+    **環境変数セットアップガイド**
+    - `MODEL_SOURCE`: `hf://<repo>`。モデルをダウンロードする HuggingFace ソース。例: `hf://openai/gpt-oss-20b`。`.safetensors` 重みファイルを含むリポジトリを使用。任意で `--include <file>` または `--revision <sha>` を追加。
+    - `MODEL_NAME`: `owner/repo`。モデル名 — `MODEL_SOURCE` の `hf://` 以降。例: `openai/gpt-oss-20b`。OpenAI エイリアスおよび SGLang `--model-path` としても使用。
+    - `MODEL_MODE`: `chat` または `embedding`。会話モデルは `chat`; embedding の場合チャートが自動で `--is-embedding` を追加。
+    - `MODEL_SUPPORTS`: モデル能力（Vision / Tools / Thinking / None）。モデルが対応するものを選択。
+    - `ENGINE_ARGS`: `--context-length 65536 --mem-fraction-static 0.85 --chunked-prefill-size 4096 --reasoning-parser gpt-oss --tool-call-parser gpt-oss`。追加の SGLang CLI フラグ。複数の `--key value` はスペース区切り。`--reasoning-parser` と `--tool-call-parser` をモデルファミリに合わせて調整。参照： https://docs.sglang.io/docs/advanced_features/server_arguments
+    - `LOG_LEVEL`: `debug`、`info`、`warn`、または `error`。llm-init コンテナのログレベル。
+    - `SGLANG_REQUIRED_GPU_MEMORY`: `8Gi`、`8192`、または `8192Mi`。必要なモデルメモリ。NVIDIA では MiB 単位の `nvidia.com/gpumem` を設定; Spark ではポッドメモリを設定。
+
+    **動作の仕組み**
+    まず `llm-init` がモデルをダウンロードして準備し、準備ができたら SGLang がサービングを開始します。両者は別 Deployment で動作しますが、App Common ストレージ経由で HF キャッシュと実行状態を共有します。
+
+    **スタック**
+    - **SGLang**（ポート 30000）: モデルを実行し API リクエストを処理
+    - **llm-init**（ポート 8090）: モデルをダウンロードし、進捗を表示し、OpenAI API を提供して SGLang へプロキシ
+
+    **アクセラレータモード**
+    | モード         | デバイス          | 詳細                                                                 |
+    |----------------|-------------------|----------------------------------------------------------------------|
+    | `nvidia`       | GPU (CUDA)        | `SGLANG_REQUIRED_GPU_MEMORY` を設定; ENGINE_ARGS で `--mem-fraction-static` を調整 |
+    | `nvidia-gb10`  | GPU (Spark)       | 上記と同様だがメモリはポッドが管理                                   |
+
+    **モデルストレージ**
+    すべてのモデルファイルは共有フォルダ `appCommon/huggingface` に保存され、`/cache/hf/hub` にマウントされます。類似アプリもモデルにこの場所を使います。
+
+    **リソースのヒント**
+    - CPU、RAM、GPU はチャートに基づき自動設定; ディスク設定は固定。
+    - 大規模モデルの SGLang ロードには数分かかることがあります。Ready になるまで Running を維持。
+    - SGLang はプレフィックスキャッシュと構造化出力（JSON、ツールコール、エージェント）に優れ、プレフィックスキャッシュはデフォルトで有効です。
