@@ -1,0 +1,44 @@
+metadata:
+  title: Base del motor vLLM
+  description: "Seleccione un modelo de Hugging Face en formato Safetensors para vLLM mediante las variables de entorno durante la instalación."
+spec:
+  upgradeDescription: |
+    vLLM pasa de v0.34.0 a v0.35.0. Las imágenes NVIDIA usan CUDA 13.2.1 y Python 3.14. Esta versión admite Inkling 2 Mini y MiniCPM5-15B-A2.5B y amplía la compatibilidad de DeepSeek-V4.1 a las GPU A100 y H100.
+
+    Antes de actualizar, recompile las extensiones binarias personalizadas de Python 3.12 para Python 3.14. Elimine `--mamba-cache-mode`, `--disable-cascade-attn` y `--log-config-file` de sus `ENGINE_ARGS` si están presentes. Se retira la compatibilidad con los modelos Mamba1 y DBRX. [Notas de la versión](https://github.com/vllm-project/vllm/releases/tag/v0.35.0)
+
+    Actualiza la consola de modelos (llm-init) de v1.3.1 a v1.7.29. Durante la actualización se copian los ajustes y el estado de ejecución de la consola a `appCommon/llm-init-run/<release>`. Los modelos descargados se conservan en `appCommon/huggingface`.
+
+  fullDescription: |
+    **NOTA IMPORTANTE**
+    Esta app es una plantilla y no puede usarse por sí sola. Para usarla, establezca las variables de entorno siguientes para conectar un modelo concreto.
+
+    **Guía de configuración de variables de entorno**
+    - `MODEL_SOURCE`: `hf://<repo>`. La fuente HuggingFace para descargar su modelo, por ejemplo `hf://Qwen/Qwen3.5-2B`. Use un repo que contenga archivos de pesos `.safetensors`. Opcionalmente añada `--include <file>` o `--revision <sha>`.
+    - `MODEL_NAME`: `owner/repo`. El nombre de su modelo — use la cadena tras `hf://` en `MODEL_SOURCE`, por ejemplo `Qwen/Qwen3.5-2B`. También se usa como alias OpenAI y vLLM `--model`.
+    - `MODEL_MODE`: Seleccione `chat` para modelos de conversación o `embedding` para modelos de embeddings.
+    - `MODEL_SUPPORTS`: Opciones de capacidad del modelo (Vision / Tools / Thinking / None). Elija lo que su modelo admite.
+    - `ENGINE_ARGS`: `--max-model-len 65536 --gpu-memory-utilization 0.9 --tensor-parallel-size 1 --max-num-batched-tokens 8192 --enable-prefix-caching --kv-cache-dtype fp8`. Flags CLI adicionales de vLLM. Separe varios pares `--key value` con espacios. https://docs.vllm.ai/en/v0.17.0/configuration/engine_args/
+    - `LOG_LEVEL`: `debug`, `info`, `warn` o `error`. Nivel de log del contenedor llm-init.
+    - `VLLM_REQUIRED_GPU_MEMORY`: `8Gi`, `8192` o `8192Mi`. Memoria de modelo necesaria. En `nvidia` establece `nvidia.com/gpumem`; en `nvidia-gb10` dimensiona la memoria del pod para gpu-inject.
+
+    **Cómo funciona**
+    Primero, `llm-init` descarga su modelo y lo prepara; luego vLLM empieza a servir el modelo cuando está listo. Ambas partes se ejecutan en Deployments separados pero comparten la caché HF y el estado de ejecución vía almacenamiento App Common.
+
+    **Stack**
+    - **vLLM** (puerto 8000): ejecuta el modelo y sirve solicitudes API
+    - **llm-init** (puerto 8090): descarga el modelo, muestra el progreso y proporciona la API OpenAI, con proxy a vLLM
+
+    **Modos de acelerador**
+    | Modo | Dispositivo | Detalles |
+    |----------------|-------------------|----------------------------------------------------------------------|
+    | `nvidia`       | GPU (CUDA)        | Establezca `VLLM_REQUIRED_GPU_MEMORY`; ajuste `--gpu-memory-utilization` en ENGINE_ARGS |
+    | `nvidia-gb10`  | GPU (Spark)       | Igual que `nvidia`; `--gpu-memory-utilization` desde ENGINE_ARGS (no se remapea automáticamente) |
+
+    **Almacenamiento del modelo**
+    Todos los archivos del modelo se guardan en una carpeta compartida en `appCommon/huggingface`, montada como `/cache/hf/hub`. Todas las apps similares usan esta ubicación para modelos.
+
+    **Consejos de recursos**
+    - CPU, RAM y GPU se autoconfiguran según el chart; los ajustes de disco son fijos.
+    - La carga de modelos vLLM puede tardar varios minutos en modelos grandes. Mantenga la app Running hasta que esté lista.
+    - Para cargas de alta concurrencia, PagedAttention de vLLM ofrece un fuerte throughput; ajuste `--max-num-batched-tokens` y `--gpu-memory-utilization` en `ENGINE_ARGS`.

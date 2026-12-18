@@ -1,0 +1,44 @@
+metadata:
+  title: Base del motore vLLM
+  description: "Durante l’installazione, seleziona un modello Hugging Face in formato Safetensors per vLLM tramite le variabili d’ambiente."
+spec:
+  upgradeDescription: |
+    vLLM passa da v0.34.0 a v0.35.0. Le immagini NVIDIA usano CUDA 13.2.1 e Python 3.14. Questa versione supporta Inkling 2 Mini e MiniCPM5-15B-A2.5B ed estende il supporto di DeepSeek-V4.1 alle GPU A100 e H100.
+
+    Prima di aggiornare, ricompila le estensioni binarie personalizzate di Python 3.12 per Python 3.14. Rimuovi `--mamba-cache-mode`, `--disable-cascade-attn` e `--log-config-file` dagli `ENGINE_ARGS` se presenti. Il supporto per i modelli Mamba1 e DBRX è stato rimosso. [Note di rilascio](https://github.com/vllm-project/vllm/releases/tag/v0.35.0)
+
+    Aggiorna la console dei modelli (llm-init) da v1.3.1 a v1.7.29. Durante l’aggiornamento, le impostazioni e lo stato di esecuzione della console vengono copiati in `appCommon/llm-init-run/<release>`. I modelli scaricati rimangono in `appCommon/huggingface`.
+
+  fullDescription: |
+    **NOTA IMPORTANTE**
+    Questa app è un template e non può essere usata da sola. Per usarla, imposta le variabili d'ambiente sotto per collegare un modello specifico.
+
+    **Guida alla configurazione delle variabili d'ambiente**
+    - `MODEL_SOURCE`: `hf://<repo>`. La fonte HuggingFace da cui scaricare il modello, ad esempio `hf://Qwen/Qwen3.5-2B`. Usa un repo che contenga file di pesi `.safetensors`. Opzionalmente aggiungi `--include <file>` o `--revision <sha>`.
+    - `MODEL_NAME`: `owner/repo`. Il nome del modello — usa la stringa dopo `hf://` in `MODEL_SOURCE`, ad esempio `Qwen/Qwen3.5-2B`. Viene anche usato come alias OpenAI e vLLM `--model`.
+    - `MODEL_MODE`: Seleziona `chat` per i modelli conversazionali o `embedding` per i modelli di embedding.
+    - `MODEL_SUPPORTS`: Opzioni di capacità del modello (Vision / Tools / Thinking / None). Scegli ciò che il modello supporta.
+    - `ENGINE_ARGS`: `--max-model-len 65536 --gpu-memory-utilization 0.9 --tensor-parallel-size 1 --max-num-batched-tokens 8192 --enable-prefix-caching --kv-cache-dtype fp8`. Flag CLI aggiuntivi di vLLM. Separa più coppie `--key value` con spazi. https://docs.vllm.ai/en/v0.17.0/configuration/engine_args/
+    - `LOG_LEVEL`: `debug`, `info`, `warn` o `error`. Livello di log del container llm-init.
+    - `VLLM_REQUIRED_GPU_MEMORY`: `8Gi`, `8192` o `8192Mi`. Memoria modello necessaria. Su `nvidia` imposta `nvidia.com/gpumem`; su `nvidia-gb10` dimensiona la memoria del pod per gpu-inject.
+
+    **Come funziona**
+    Prima `llm-init` scarica il modello e lo prepara, poi vLLM inizia a servirlo quando è pronto. Le due parti girano in Deployment separati ma condividono la cache HF e lo stato di esecuzione via App Common storage.
+
+    **Stack**
+    - **vLLM** (porta 8000): esegue il modello e serve le richieste API
+    - **llm-init** (porta 8090): scarica il modello, mostra l'avanzamento e fornisce l'API OpenAI, con proxy verso vLLM
+
+    **Modalità accelerator**
+    | Modalità | Dispositivo | Dettagli |
+    |----------------|-------------------|----------------------------------------------------------------------|
+    | `nvidia`       | GPU (CUDA)        | Imposta `VLLM_REQUIRED_GPU_MEMORY`; regola `--gpu-memory-utilization` in ENGINE_ARGS |
+    | `nvidia-gb10`  | GPU (Spark)       | Come `nvidia`; `--gpu-memory-utilization` da ENGINE_ARGS (non rimappato automaticamente) |
+
+    **Archiviazione del modello**
+    Tutti i file del modello sono conservati in una cartella condivisa in `appCommon/huggingface`, montata come `/cache/hf/hub`. Tutte le app simili usano questa posizione per i modelli.
+
+    **Suggerimenti sulle risorse**
+    - CPU, RAM e GPU si autoconfigurano in base al chart; le impostazioni disco sono fisse.
+    - Il caricamento dei modelli vLLM può richiedere diversi minuti per modelli grandi. Tieni l'app Running fino a quando è pronta.
+    - Per carichi ad alta concorrenza, PagedAttention di vLLM offre un forte throughput; regola `--max-num-batched-tokens` e `--gpu-memory-utilization` in `ENGINE_ARGS`.

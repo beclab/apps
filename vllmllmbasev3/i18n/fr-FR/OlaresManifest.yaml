@@ -1,0 +1,44 @@
+metadata:
+  title: Base du moteur vLLM
+  description: "À l’installation, choisissez un modèle Hugging Face au format Safetensors pour vLLM à l’aide des variables d’environnement."
+spec:
+  upgradeDescription: |
+    vLLM passe de v0.34.0 à v0.35.0. Les images NVIDIA utilisent CUDA 13.2.1 et Python 3.14. Cette version prend en charge Inkling 2 Mini et MiniCPM5-15B-A2.5B et étend la prise en charge de DeepSeek-V4.1 aux GPU A100 et H100.
+
+    Avant la mise à niveau, recompilez vos extensions binaires Python 3.12 pour Python 3.14. Supprimez `--mamba-cache-mode`, `--disable-cascade-attn` et `--log-config-file` de vos `ENGINE_ARGS` si ces options y figurent. La prise en charge des modèles Mamba1 et DBRX est supprimée. [Notes de version](https://github.com/vllm-project/vllm/releases/tag/v0.35.0)
+
+    La console de modèles (llm-init) passe de v1.3.1 à v1.7.29. La mise à niveau copie les paramètres et l’état d’exécution de la console dans `appCommon/llm-init-run/<release>`. Les modèles téléchargés restent dans `appCommon/huggingface`.
+
+  fullDescription: |
+    **NOTE IMPORTANTE**
+    Cette application est un modèle et ne peut pas être utilisée seule. Pour l'utiliser, définissez les variables d'environnement ci-dessous afin de connecter un modèle spécifique.
+
+    **Guide de configuration des variables d'environnement**
+    - `MODEL_SOURCE` : `hf://<repo>`. La source HuggingFace pour télécharger votre modèle, par exemple `hf://Qwen/Qwen3.5-2B`. Utilisez un dépôt contenant des fichiers de poids `.safetensors`. Ajoutez éventuellement `--include <file>` ou `--revision <sha>`.
+    - `MODEL_NAME` : `owner/repo`. Le nom de votre modèle — utilisez la chaîne après `hf://` dans `MODEL_SOURCE`, par exemple `Qwen/Qwen3.5-2B`. Utilisé aussi comme alias OpenAI et vLLM `--model`.
+    - `MODEL_MODE` : Choisissez `chat` pour un modèle conversationnel ou `embedding` pour un modèle de plongement vectoriel.
+    - `MODEL_SUPPORTS` : Options de capacité du modèle (Vision / Tools / Thinking / None). Choisissez ce que votre modèle prend en charge.
+    - `ENGINE_ARGS` : `--max-model-len 65536 --gpu-memory-utilization 0.9 --tensor-parallel-size 1 --max-num-batched-tokens 8192 --enable-prefix-caching --kv-cache-dtype fp8`. Indicateurs CLI vLLM supplémentaires. Séparez plusieurs paires `--key value` par des espaces. https://docs.vllm.ai/en/v0.17.0/configuration/engine_args/
+    - `LOG_LEVEL` : `debug`, `info`, `warn` ou `error`. Niveau de journal du conteneur llm-init.
+    - `VLLM_REQUIRED_GPU_MEMORY` : `8Gi`, `8192` ou `8192Mi`. Mémoire modèle nécessaire. Sur `nvidia`, définit `nvidia.com/gpumem` ; sur `nvidia-gb10`, dimensionne la mémoire du pod pour gpu-inject.
+
+    **Fonctionnement**
+    D'abord, `llm-init` télécharge votre modèle et le prépare, puis vLLM commence à servir le modèle quand il est prêt. Les deux parties tournent dans des Deployments séparés mais partagent le cache HF et l'état d'exécution via le stockage App Common.
+
+    **Stack**
+    - **vLLM** (port 8000) : exécute le modèle et sert les requêtes API
+    - **llm-init** (port 8090) : télécharge le modèle, affiche la progression et fournit l'API OpenAI, avec proxy vers vLLM
+
+    **Modes accélérateur**
+    | Mode | Périphérique | Détails |
+    |----------------|-------------------|----------------------------------------------------------------------|
+    | `nvidia`       | GPU (CUDA)        | Définir `VLLM_REQUIRED_GPU_MEMORY` ; régler `--gpu-memory-utilization` dans ENGINE_ARGS |
+    | `nvidia-gb10`  | GPU (Spark)       | Comme `nvidia` ; `--gpu-memory-utilization` depuis ENGINE_ARGS (non remappé automatiquement) |
+
+    **Stockage du modèle**
+    Tous les fichiers du modèle sont stockés dans un dossier partagé à `appCommon/huggingface`, monté comme `/cache/hf/hub`. Toutes les apps similaires utilisent cet emplacement pour les modèles.
+
+    **Conseils ressources**
+    - CPU, RAM et GPU se configurent automatiquement selon le chart ; les réglages disque sont fixes.
+    - Le chargement de modèles vLLM peut prendre plusieurs minutes pour les grands modèles. Gardez l'app Running jusqu'à ce qu'elle soit prête.
+    - Pour les charges à haute concurrence, PagedAttention de vLLM offre un fort débit ; réglez `--max-num-batched-tokens` et `--gpu-memory-utilization` dans `ENGINE_ARGS`.

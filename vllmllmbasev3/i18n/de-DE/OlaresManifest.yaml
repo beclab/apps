@@ -1,0 +1,44 @@
+metadata:
+  title: Basis für vLLM
+  description: "Wählen Sie bei der Installation über Umgebungsvariablen ein Hugging-Face-Modell im Safetensors-Format für vLLM."
+spec:
+  upgradeDescription: |
+    vLLM wird von v0.34.0 auf v0.35.0 aktualisiert. Die NVIDIA-Images verwenden CUDA 13.2.1 und Python 3.14. Diese Version unterstützt Inkling 2 Mini und MiniCPM5-15B-A2.5B sowie DeepSeek-V4.1 auf A100 und H100.
+
+    Kompilieren Sie eigene Binärerweiterungen für Python 3.12 vor dem Upgrade für Python 3.14 neu. Entfernen Sie `--mamba-cache-mode`, `--disable-cascade-attn` und `--log-config-file` aus Ihren `ENGINE_ARGS`, falls vorhanden. Die Unterstützung für Mamba1-Modelle und DBRX entfällt. [Versionshinweise](https://github.com/vllm-project/vllm/releases/tag/v0.35.0)
+
+    Aktualisiert die Modellkonsole (llm-init) von v1.3.1 auf v1.7.29. Beim Upgrade werden vorhandene Konsoleneinstellungen und Laufzeitdaten nach `appCommon/llm-init-run/<release>` kopiert. Heruntergeladene Modelldateien bleiben in `appCommon/huggingface`.
+
+  fullDescription: |
+    **WICHTIGER HINWEIS**
+    Diese App ist eine Vorlage und kann nicht allein verwendet werden. Um sie zu nutzen, setzen Sie die folgenden Umgebungsvariablen, um ein bestimmtes Modell anzubinden.
+
+    **Leitfaden zur Einrichtung der Umgebungsvariablen**
+    - `MODEL_SOURCE`: `hf://<repo>`. Die HuggingFace-Quelle zum Herunterladen Ihres Modells, z. B. `hf://Qwen/Qwen3.5-2B`. Verwenden Sie ein Repo mit `.safetensors`-Gewichtungsdateien. Optional `--include <file>` oder `--revision <sha>` anhängen.
+    - `MODEL_NAME`: `owner/repo`. Der Name Ihres Modells — der String nach `hf://` in `MODEL_SOURCE`, z. B. `Qwen/Qwen3.5-2B`. Wird auch als OpenAI-Alias und vLLM `--model` verwendet.
+    - `MODEL_MODE`: Verwenden Sie `chat` für Dialogmodelle und `embedding` für Embedding-Modelle.
+    - `MODEL_SUPPORTS`: Modellfähigkeitsoptionen (Vision / Tools / Thinking / None). Wählen Sie, was Ihr Modell unterstützt.
+    - `ENGINE_ARGS`: `--max-model-len 65536 --gpu-memory-utilization 0.9 --tensor-parallel-size 1 --max-num-batched-tokens 8192 --enable-prefix-caching --kv-cache-dtype fp8`. Zusätzliche vLLM-CLI-Flags. Mehrere `--key value`-Paare durch Leerzeichen trennen. https://docs.vllm.ai/en/v0.17.0/configuration/engine_args/
+    - `LOG_LEVEL`: `debug`, `info`, `warn` oder `error`. Log-Level für den llm-init-Container.
+    - `VLLM_REQUIRED_GPU_MEMORY`: `8Gi`, `8192` oder `8192Mi`. Benötigter Modellspeicher. Auf `nvidia` setzt dies `nvidia.com/gpumem`; auf `nvidia-gb10` dimensioniert es den Pod-Speicher für gpu-inject.
+
+    **So funktioniert es**
+    Zuerst lädt `llm-init` Ihr Modell herunter und bereitet es vor, dann startet vLLM das Serving, wenn es bereit ist. Beide Teile laufen in getrennten Deployments, teilen aber den HF-Cache und den Run-State über App-Common-Speicher.
+
+    **Stack**
+    - **vLLM** (Port 8000): führt das Modell aus und bedient API-Anfragen
+    - **llm-init** (Port 8090): lädt das Modell herunter, zeigt den Fortschritt und stellt die OpenAI-API bereit, mit Proxy zu vLLM
+
+    **Accelerator-Modi**
+    | Modus | Gerät | Details |
+    |----------------|-------------------|----------------------------------------------------------------------|
+    | `nvidia`       | GPU (CUDA)        | `VLLM_REQUIRED_GPU_MEMORY` setzen; `--gpu-memory-utilization` in ENGINE_ARGS anpassen |
+    | `nvidia-gb10`  | GPU (Spark)       | Wie `nvidia`; `--gpu-memory-utilization` aus ENGINE_ARGS (nicht auto-umgemappt) |
+
+    **Modellspeicher**
+    Alle Modelldateien werden in einem gemeinsamen Ordner unter `appCommon/huggingface` gespeichert, gemountet als `/cache/hf/hub`. Alle ähnlichen Apps nutzen diesen Ort für Modelle.
+
+    **Ressourcen-Tipps**
+    - CPU, RAM und GPU konfigurieren sich automatisch anhand des Charts; Festplatteneinstellungen sind fest.
+    - Das Laden von vLLM-Modellen kann bei großen Modellen mehrere Minuten dauern. Lassen Sie die App Running, bis sie bereit ist.
+    - Für hohe Parallelität liefert vLLMs PagedAttention starken Durchsatz; passen Sie `--max-num-batched-tokens` und `--gpu-memory-utilization` in `ENGINE_ARGS` an.
