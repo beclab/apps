@@ -52,3 +52,254 @@ data:
 
     if __name__ == '__main__':
         backup(Path('/data'), os.environ['CHART_VERSION'])
+  migrate.py: |
+    import os
+    import shutil
+    import sqlite3
+    import stat
+    from pathlib import Path
+
+    root = Path('/state')
+    data = root / 'data'
+    cache = Path('/old-data')
+    stage = root / '.openwebui-staging'
+    original = root / '.openwebui-original'
+    db = 'webui.db'
+
+    def entries(path):
+        return list(path.iterdir())
+
+    def validate(path):
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+            raise RuntimeError('Missing or invalid database. Restore the original data before retrying.')
+
+    # The datasets 4.x Arrow cache may be a root-private directory. Only
+    # reconstruct it when the pinned public SpeechT5 export is available.
+    hf = Path('cache/embedding/models')
+    speakers = 'Matthijs/cmu-arctic-xvectors'
+    revision = '36e87b347a6a70f0420445b02ec40c55556f9ed7'
+    digest = '4c0eef901e721b645068e14f704524ba6af3913d526a9e543fdd4d124eb9391b'
+    repo = hf / 'hub/datasets--Matthijs--cmu-arctic-xvectors'
+    snapshot = repo / 'snapshots' / revision
+    derived = hf / 'datasets'
+
+    def private_cache(path, source):
+        return (path.relative_to(source) in (derived, snapshot)
+                and path.lstat().st_uid == 0 and not os.access(path, os.R_OK | os.X_OK))
+
+    def rebuild_speakers(target, skipped):
+        import hashlib
+        blob = target / repo / 'blobs' / digest
+        if not blob.is_file() or not blob.resolve(strict=True).is_relative_to(target / hf):
+            raise RuntimeError('Missing SpeechT5 speaker export. Original data retained.')
+        with blob.open('rb') as f:
+            if hashlib.file_digest(f, 'sha256').hexdigest() != digest:
+                raise RuntimeError('Invalid SpeechT5 speaker export. Original data retained.')
+        parquet = target / snapshot / 'default/validation/0000.parquet'
+        if snapshot in skipped:
+            parquet.parent.mkdir(parents=True)
+            parquet.symlink_to(os.path.relpath(blob, parquet.parent))
+        if derived in skipped:
+            from datasets.packaged_modules.parquet.parquet import Parquet
+            builder = Parquet(cache_dir=str(target / derived), repo_id=speakers,
+                              dataset_name=speakers.split('/')[-1], hash=revision,
+                              data_files={'validation': [str(blob)]})
+            builder.download_and_prepare()
+            built = Path(builder.cache_dir)
+            if not (built / 'cmu-arctic-xvectors-validation.arrow').is_file():
+                raise RuntimeError('Failed to rebuild the SpeechT5 speaker cache.')
+            # The upstream loader requests the default configuration by repo ID.
+            built.parents[1].rename(built.parents[1].with_name('default'))
+        print('Verified local SpeechT5 speaker export and restored its cache.')
+
+    def cache_index(path, source):
+        # HF writes its regenerable tree listing as 0600, even for public models.
+        # Never skip weights, snapshots, keys, or arbitrary unreadable files.
+        import re
+        if path.lstat().st_uid != 0 or os.access(path, os.R_OK):
+            return False
+        if re.fullmatch(r'cache/embedding/models/xet/logs/xet_[^/]+\.log', path.relative_to(source).as_posix()):
+            return True
+        return re.fullmatch(
+            r'cache/(?:whisper|embedding)/models/(?:hub/)?models--[^/]+/trees/[a-f0-9]{40}\.json',
+            path.relative_to(source).as_posix(),
+        )
+
+    def cache_link(path, source):
+        # Preserve relative snapshot links without following them during the copy.
+        rel = path.relative_to(source)
+        if len(rel.parts) < 2 or rel.parts[0] != 'cache':
+            raise RuntimeError(f'Unexpected link outside cache: {rel}')
+        base = source / 'cache'
+        seen = set()
+        dest = path
+        while not seen or dest.is_symlink():
+            if dest in seen or len(seen) >= 40:
+                raise RuntimeError(f'Cyclic or excessive links: {rel}')
+            seen.add(dest)
+            link = os.readlink(dest)
+            if os.path.isabs(link):
+                raise RuntimeError(f'Absolute link: {rel}')
+            if dest == path:
+                first_link = link
+            dest = dest.parent
+            for part in Path(link).parts:
+                if not stat.S_ISDIR(dest.lstat().st_mode):
+                    raise RuntimeError(f'Invalid link component: {rel}')
+                if part == '..':
+                    if dest == base:
+                        raise RuntimeError(f'Link escapes cache: {rel}')
+                    dest = dest.parent
+                else:
+                    dest = dest / part
+        if not stat.S_ISREG(dest.lstat().st_mode) or cache_index(dest, source):
+            raise RuntimeError(f'Invalid cache link target: {rel}')
+        return first_link
+
+    def measure(path, source):
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            if private_cache(path, source):
+                return 64 * 1024**2
+            return 4096 + sum(measure(item, source) for item in entries(path))
+        if stat.S_ISLNK(info.st_mode):
+            cache_link(path, source)
+            return 4096
+        if stat.S_ISREG(info.st_mode) and cache_index(path, source):
+            return 0
+        if not stat.S_ISREG(info.st_mode) or not os.access(path, os.R_OK):
+            raise RuntimeError(f'Unsupported or unreadable entry: {path}. Check migrate-data logs and restore access to the original data before retrying.')
+        return info.st_size + 4096
+
+    def main():
+        os.umask(0o077)
+        if any(p.is_symlink() for p in (stage, original, data)):
+            raise RuntimeError('Unsafe migration path')
+        data.mkdir(exist_ok=True)
+        if stage.exists():
+            # Only our private work tree is disposable. Never merge a partial copy.
+            if entries(stage) and not (stage / '.owned').is_file():
+                raise RuntimeError('Unexpected staging directory. Check migrate-data logs and restore access to the original data before retrying.')
+            shutil.rmtree(stage)
+        current = entries(data)
+        if data / db in current:
+            validate(data / db)
+            if (data / db).stat().st_uid == os.getuid():
+                print('Using existing application data.')
+                return
+            source = data
+        elif original.exists():
+            if current:
+                raise RuntimeError('Incomplete data alongside the original. Check migrate-data logs and restore access to the original data before retrying.')
+            source = original
+            # A prior install may have created only migration markers before
+            # the Cache copy. Resume that copy if the first rename succeeded.
+            if not (original / db).exists() and entries(original) and all(
+                x.name.startswith('.migration_done_') and x.is_file() and not x.is_symlink()
+                for x in entries(original)
+            ):
+                source = cache
+        elif current:
+            if any(not x.name.startswith('.migration_done_') for x in current):
+                raise RuntimeError('Data directory has no database. Check the original files before retrying.')
+            if not entries(cache):
+                return
+            source = cache
+        elif entries(cache):
+            source = cache
+        else:
+            print('Fresh install, no data to migrate.')
+            return
+
+        validate(source / db)
+        if current and original.exists():
+            raise RuntimeError('An earlier original exists. Check data before retrying.')
+        required = measure(source, source) + (source / db).stat().st_size + 64 * 1024**2
+        if shutil.disk_usage(root).free < required:
+            raise RuntimeError('Insufficient disk space for migration and database backup.')
+        stage.mkdir()
+        (stage / '.owned').touch()
+        target = stage / 'data'
+        # Copy as the application user without inheriting source owners or modes.
+        skipped = set()
+        def copy_tree(src, dst):
+            dst.mkdir()
+            for item in entries(src):
+                out = dst / item.name
+                if item.is_symlink():
+                    out.symlink_to(cache_link(item, source))
+                elif item.is_dir():
+                    if private_cache(item, source):
+                        skipped.add(item.relative_to(source))
+                        continue
+                    copy_tree(item, out)
+                elif item.is_file():
+                    if cache_index(item, source):
+                        print('Skipping private Hugging Face index or transfer log', item.relative_to(source))
+                        continue
+                    with open(item, 'rb', opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW)) as src_file:
+                        with out.open('xb') as dst_file:
+                            shutil.copyfileobj(src_file, dst_file)
+                else:
+                    raise RuntimeError('Unsupported file type')
+        copy_tree(source, target)
+        if skipped:
+            rebuild_speakers(target, skipped)
+        # Open the copy with its WAL before publishing the entire directory.
+        from contextlib import closing
+        with closing(sqlite3.connect((target / db).as_uri() + '?mode=rw', uri=True)) as con:
+            if con.execute('PRAGMA integrity_check').fetchall() != [('ok',)] or not con.execute('SELECT 1 FROM sqlite_master LIMIT 1').fetchone():
+                raise RuntimeError('Invalid database copy')
+        if current:
+            data.rename(original)
+        # A retry after the first rename uses the untouched original above.
+        target.replace(data)
+        shutil.rmtree(stage)
+        print('Verified data published. Original files retained.')
+
+    if __name__ == '__main__':
+        try:
+            main()
+        except Exception:
+            print('Migration stopped. Check migrate-data logs. Inspect appData/data, appData/.openwebui-original or the read-only legacy Cache before retrying.', flush=True)
+            raise
+
+  prepare-audio.py: |
+    # v0.14.2 uses a legacy dataset script unsupported by datasets 4.
+    # Only adapt the local SpeechT5 call. Never edit the image or user data.
+    from pathlib import Path
+    import textwrap
+
+    source = Path('/app/backend/open_webui/routers/audio/__init__.py').read_text()
+    call = """        request.app.state.speech_speaker_embeddings_dataset = load_dataset(
+                'Matthijs/cmu-arctic-xvectors', split='validation'
+            )"""
+    fallback = """
+    except (FileNotFoundError, ConnectionError, RuntimeError) as exc:
+        if isinstance(exc, RuntimeError) and 'Dataset scripts are no longer supported' not in str(exc):
+            raise
+        import hashlib
+        from huggingface_hub import hf_hub_download
+        from datasets import Dataset
+        import pyarrow.parquet as parquet
+
+        path = hf_hub_download(
+            'Matthijs/cmu-arctic-xvectors', repo_type='dataset',
+            revision='36e87b347a6a70f0420445b02ec40c55556f9ed7',
+            filename='default/validation/0000.parquet',
+        )
+        with open(path, 'rb') as export:
+            if hashlib.file_digest(export, 'sha256').hexdigest() != '4c0eef901e721b645068e14f704524ba6af3913d526a9e543fdd4d124eb9391b':
+                raise RuntimeError('SpeechT5 speaker export failed verification')
+            export.seek(0)
+            speakers = Dataset(parquet.read_table(export))
+        request.app.state.speech_speaker_embeddings_dataset = speakers
+    """
+    if source.count(call) == 1:
+        replacement = '        try:\n' + textwrap.indent(call, '    ') + textwrap.indent(fallback, '        ')
+        source = source.replace(call, replacement)
+        compile(source, 'audio/__init__.py', 'exec')
+    else:
+        print('Unexpected audio router version. Leaving upstream SpeechT5 loader unchanged.')
+    Path('/audio-router/__init__.py').write_text(source)
