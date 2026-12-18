@@ -25,6 +25,7 @@
 {{- end -}}
 
 {{- define "embeddinggemma2v3.embedTag" -}}4e80c4e{{- end -}}
+{{- define "embeddinggemma2v3.embedTagGpu" -}}fcc4400{{- end -}}
 {{- define "embeddinggemma2v3.llmInitTag" -}}v1.7.31{{- end -}}
 {{- define "embeddinggemma2v3.unifiedRepo" -}}onnx-community/embeddinggemma-2-ONNX{{- end -}}
 {{- define "embeddinggemma2v3.modelRevision" -}}main{{- end -}}
