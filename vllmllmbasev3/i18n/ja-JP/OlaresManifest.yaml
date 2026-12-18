@@ -1,0 +1,44 @@
+metadata:
+  title: vLLM エンジンベース
+  description: "インストール時に環境変数を設定し、vLLM で使用する Hugging Face の Safetensors 形式のモデルを選択します。"
+spec:
+  upgradeDescription: |
+    vLLM を v0.34.0 から v0.35.0 に更新します。NVIDIA イメージは CUDA 13.2.1 と Python 3.14 を使用します。Inkling 2 Mini と MiniCPM5-15B-A2.5B に対応し、A100 と H100 GPU でも DeepSeek-V4.1 を利用できるようになりました。
+
+    更新前に Python 3.12 用の独自バイナリ拡張を Python 3.14 用に再ビルドしてください。`ENGINE_ARGS` に `--mamba-cache-mode`、`--disable-cascade-attn`、`--log-config-file` があれば削除してください。Mamba1 系モデルと DBRX はサポート対象から外れました。 [リリースノート](https://github.com/vllm-project/vllm/releases/tag/v0.35.0)
+
+    モデルコンソール（llm-init）を v1.3.1 から v1.7.29 に更新します。アップグレード時に既存のコンソール設定と実行状態を `appCommon/llm-init-run/<release>` にコピーします。ダウンロード済みのモデルは引き続き `appCommon/huggingface` に保存されます。
+
+  fullDescription: |
+    **重要なお知らせ**
+    このアプリはテンプレートであり、単体では使用できません。使用するには、以下の環境変数を設定して特定のモデルを接続してください。
+
+    **環境変数セットアップガイド**
+    - `MODEL_SOURCE`: `hf://<repo>`。モデルをダウンロードする HuggingFace ソース。例: `hf://Qwen/Qwen3.5-2B`。`.safetensors` 重みファイルを含むリポジトリを使用。必要に応じて `--include <file>` または `--revision <sha>` を付与。
+    - `MODEL_NAME`: `owner/repo`。モデル名 — `MODEL_SOURCE` の `hf://` 以降の文字列。例: `Qwen/Qwen3.5-2B`。OpenAI エイリアスおよび vLLM `--model` としても使用。
+    - `MODEL_MODE`: 対話モデルには `chat`、埋め込みモデルには `embedding` を選択します。
+    - `MODEL_SUPPORTS`: モデル能力オプション（Vision / Tools / Thinking / None）。モデルが対応するものを選択。
+    - `ENGINE_ARGS`: `--max-model-len 65536 --gpu-memory-utilization 0.9 --tensor-parallel-size 1 --max-num-batched-tokens 8192 --enable-prefix-caching --kv-cache-dtype fp8`。追加の vLLM CLI フラグ。複数の `--key value` はスペース区切り。https://docs.vllm.ai/en/v0.17.0/configuration/engine_args/
+    - `LOG_LEVEL`: `debug`、`info`、`warn`、または `error`。llm-init コンテナのログレベル。
+    - `VLLM_REQUIRED_GPU_MEMORY`: `8Gi`、`8192`、または `8192Mi`。必要なモデルメモリ。`nvidia` では `nvidia.com/gpumem` を設定；`nvidia-gb10` では gpu-inject 用に Pod メモリを設定します。
+
+    **動作の仕組み**
+    まず `llm-init` がモデルをダウンロードして準備し、準備ができたら vLLM がサービングを開始します。両者は別 Deployment で動作しますが、App Common ストレージ経由で HF キャッシュと実行状態を共有します。
+
+    **スタック**
+    - **vLLM**（ポート 8000）: モデルを実行し API リクエストを提供
+    - **llm-init**（ポート 8090）: モデルをダウンロードし進捗を表示し、vLLM へプロキシする OpenAI API を提供
+
+    **アクセラレータモード**
+    | モード | デバイス | 詳細 |
+    |----------------|-------------------|----------------------------------------------------------------------|
+    | `nvidia`       | GPU (CUDA)        | `VLLM_REQUIRED_GPU_MEMORY` を設定；ENGINE_ARGS で `--gpu-memory-utilization` を調整 |
+    | `nvidia-gb10`  | GPU (Spark)       | `nvidia` と同様；`--gpu-memory-utilization` は ENGINE_ARGS から（自動リマップなし） |
+
+    **モデルストレージ**
+    すべてのモデルファイルは `appCommon/huggingface` の共有フォルダに保存され、`/cache/hf/hub` としてマウントされます。同様のアプリはすべてこの場所をモデルに使います。
+
+    **リソースのヒント**
+    - CPU・RAM・GPU はチャートに基づき自動構成；ディスク設定は固定。
+    - 大規模モデルでは vLLM のモデル読み込みに数分かかることがあります。準備完了までアプリを Running のままにしてください。
+    - 高並行ワークロードでは vLLM の PagedAttention が高いスループットを発揮；`ENGINE_ARGS` で `--max-num-batched-tokens` と `--gpu-memory-utilization` を調整してください。
