@@ -1,0 +1,247 @@
+{{- $oe := .Values.olaresEnv | default dict -}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: openbot
+  namespace: "{{ .Release.Namespace }}"
+  labels:
+    io.kompose.service: openbot
+spec:
+  replicas: {{ .Values.workloads.openbot.replicaCount }}
+  selector:
+    matchLabels:
+      io.kompose.service: openbot
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        io.kompose.service: openbot
+        bytetrade.io/terminal: openbot
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      initContainers:
+        - name: fix-data-perms
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 0
+          command:
+            - sh
+            - -ec
+            - |
+              mkdir -p /data /tmp/.X11-unix
+              if [ "$(stat -c '%u:%g' /data)" != "1000:1000" ]; then
+                chown 1000:1000 /data
+              fi
+              if [ "$(stat -c '%a' /data)" != "700" ]; then
+                chmod 0700 /data
+              fi
+              # Shared exchange volume (host: App Common /exchange) for handing files
+              # to other Olares apps. Does not ship or require dsh-bridge.
+              if [ -d /common ]; then
+                mkdir -p /common/agents /common/sessions /common/tmp
+                chown -R 1000:1000 /common
+                chmod 2775 /common /common/agents /common/sessions /common/tmp
+              fi
+              chmod 1777 /tmp/.X11-unix
+              # VPN profile drop folder (NordVPN WireGuard .conf files).
+              mkdir -p /data/vpn-profiles
+              chown 1000:1000 /data/vpn-profiles
+              chmod 0770 /data/vpn-profiles
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: common
+              mountPath: /common
+            - name: x11-unix
+              mountPath: /tmp/.X11-unix
+      containers:
+        - name: xvnc
+          image: "{{ .Values.xvncImage.repository }}:{{ .Values.xvncImage.tag }}"
+          imagePullPolicy: "{{ .Values.xvncImage.pullPolicy }}"
+          command:
+            - /bin/sh
+            - /etc/openbot/start-xvnc.sh
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: http
+              containerPort: 5800
+              protocol: TCP
+          env:
+            - name: HOME
+              value: /tmp
+            - name: OPENBOT_UI_SIZE
+              value: {{ ($oe.OPENBOT_UI_SIZE | default "1280x800") | quote }}
+            - name: TZ
+              value: {{ ($oe.TZ | default "UTC") | quote }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          volumeMounts:
+            - name: x11-unix
+              mountPath: /tmp/.X11-unix
+            - name: scripts
+              mountPath: /etc/openbot
+              readOnly: true
+        - name: openbot
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: "{{ .Values.image.pullPolicy }}"
+          command:
+            - /usr/bin/tini
+            - --
+            - /bin/bash
+            - /etc/openbot/start-openbot.sh
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          env:
+            - name: OPENBOT_DISPLAY_SIZE
+              value: {{ ($oe.OPENBOT_DISPLAY_SIZE | default "1280x800") | quote }}
+            - name: OPENBOT_DISABLE_GPU
+              value: "1"
+            - name: VPN_ENABLED
+              value: {{ ($oe.VPN_ENABLED | default "false") | quote }}
+            - name: VPN_PROFILE
+              value: {{ ($oe.VPN_PROFILE | default "") | quote }}
+            - name: TZ
+              value: {{ ($oe.TZ | default "UTC") | quote }}
+          startupProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - test -s /run/openbot/openbot.pid && kill -0 $(cat /run/openbot/openbot.pid)
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - test -s /run/openbot/openbot.pid && kill -0 $(cat /run/openbot/openbot.pid)
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - test -s /run/openbot/openbot.pid && kill -0 $(cat /run/openbot/openbot.pid)
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            requests:
+              cpu: 250m
+              memory: 1Gi
+            limits:
+              cpu: "4"
+              memory: 8Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: common
+              mountPath: /data/common
+            - name: dshm
+              mountPath: /dev/shm
+            - name: x11-unix
+              mountPath: /tmp/.X11-unix
+            - name: scripts
+              mountPath: /etc/openbot
+              readOnly: true
+      volumes:
+        - name: data
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/openbot"
+            type: DirectoryOrCreate
+        - name: common
+          hostPath:
+            path: "{{ .Values.userspace.appCommon }}/exchange"
+            type: DirectoryOrCreate
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+        - name: x11-unix
+          emptyDir: {}
+        - name: scripts
+          configMap:
+            name: openbot-scripts
+            defaultMode: 0555
+      restartPolicy: Always
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openbot
+  namespace: "{{ .Release.Namespace }}"
+  labels:
+    io.kompose.service: openbot
+spec:
+  type: ClusterIP
+  selector:
+    io.kompose.service: openbot
+  ports:
+    - name: http
+      protocol: TCP
+      port: 5800
+      targetPort: 5800
