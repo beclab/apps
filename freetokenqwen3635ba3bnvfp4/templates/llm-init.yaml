@@ -71,12 +71,11 @@ spec:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: llm-init
     spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
       restartPolicy: Always
       volumes:
-        - name: legacy-run-state
-          hostPath:
-            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
-            type: DirectoryOrCreate
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
@@ -85,53 +84,6 @@ spec:
           hostPath:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
-      initContainers:
-        - name: migrate-run-state
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -ec
-            - |
-              mkdir -p /run/llm-init
-              chown 1000:1000 /run/llm-init
-              if [ -f /run/llm-init/model-spec.json ]; then
-                exit 0
-              fi
-              if [ -f /legacy-run-state/model-spec.json ]; then
-                # Publish the config last so an interrupted copy can be retried.
-                stage=/run/llm-init/.legacy-migration
-                mkdir -p "$stage"
-                cp -a /legacy-run-state/. "$stage/"
-                mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
-                cp -a "$stage/." /run/llm-init/
-                rm -rf "$stage"
-                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
-              fi
-          volumeMounts:
-            - name: legacy-run-state
-              mountPath: /legacy-run-state
-              readOnly: true
-            - name: run-state
-              mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
-          resources:
-            requests: {cpu: 10m, memory: 16Mi}
-            limits: {cpu: 100m, memory: 64Mi}
-        # hostPath dirs are created root-owned; llm-init runs as UID 1000.
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - "mkdir -p /cache/hf/hub/.locks /cache/hf/hub/freetoken-cache && chown 1000:1000 /cache/hf/hub /cache/hf/hub/.locks /cache/hf/hub/freetoken-cache /run/llm-init"
-          volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
-            - name: run-state
-              mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
       containers:
         - name: llm-init
           image: docker.io/beclab/llm-init:v1.7.26
@@ -200,6 +152,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /cache/hf/hub/.locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:
