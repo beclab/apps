@@ -1,0 +1,355 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbot-scripts
+  namespace: "{{ .Release.Namespace }}"
+data:
+  start-xvnc.sh: |
+    #!/bin/sh
+    set -eu
+    umask 077
+
+    parse_ui_size() {
+      raw="${1:-}"
+      case "$raw" in
+        [1-9][0-9][0-9]x[1-9][0-9][0-9]|\
+        [1-9][0-9][0-9]x[1-9][0-9][0-9][0-9]|\
+        [1-9][0-9][0-9][0-9]x[1-9][0-9][0-9]|\
+        [1-9][0-9][0-9][0-9]x[1-9][0-9][0-9][0-9])
+          w="${raw%x*}"
+          h="${raw#*x}"
+          if [ "$w" -ge 640 ] && [ "$w" -le 3840 ] && [ "$h" -ge 480 ] && [ "$h" -le 2160 ]; then
+            printf '%s %s\n' "$w" "$h"
+            return 0
+          fi
+          ;;
+      esac
+      [ -z "$raw" ] || echo "OPENBOT_UI_SIZE is invalid ($raw); falling back to 1280x800." >&2
+      printf '1280 800\n'
+    }
+
+    set -- $(parse_ui_size "${OPENBOT_UI_SIZE:-1280x800}")
+    UI_W="$1"
+    UI_H="$2"
+
+    mkdir -p /tmp/.X11-unix /tmp/nginx/body /tmp/nginx/proxy
+    chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+    rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 /tmp/vnc.sock
+
+    # Copy nginx into /tmp as UID 1000 to strip Linux file capabilities (cap_net_bind_service)
+    # that fail exec under allowPrivilegeEscalation: false.
+    cp /opt/base/sbin/nginx /tmp/nginx/nginx
+    chmod 0755 /tmp/nginx/nginx
+
+    cat > /tmp/.webdata.json <<EOF
+    {
+      "webUniqueVersion": "1.0.0",
+      "applicationName": "OpenBot",
+      "applicationVersion": "0.92.0",
+      "darkMode": true,
+      "applicationWindowWidth": ${UI_W},
+      "applicationWindowHeight": ${UI_H},
+      "audioSupport": false,
+      "microphoneSupport": false,
+      "webAuthSupport": false,
+      "fileManager": false,
+      "notificationSupport": false,
+      "terminal": false,
+      "hostClipboardSync": true
+    }
+    EOF
+
+    cat > /tmp/nginx/nginx.conf <<'EOF'
+    worker_processes 2;
+    pid /tmp/nginx/nginx.pid;
+    error_log /dev/stderr warn;
+
+    events {
+      worker_connections 1024;
+    }
+
+    http {
+      include /opt/base/etc/nginx/mime.types;
+      default_type application/octet-stream;
+      server_tokens off;
+      client_body_temp_path /tmp/nginx/body;
+      proxy_temp_path /tmp/nginx/proxy;
+      access_log off;
+      sendfile on;
+      tcp_nodelay on;
+
+      map $http_upgrade $connection_upgrade {
+        default upgrade;
+        ""      close;
+      }
+
+      server {
+        listen 5800;
+        add_header Cache-Control no-cache;
+        root /opt/noVNC;
+        index index.html;
+
+        sub_filter_once off;
+        sub_filter_types application/javascript text/javascript application/manifest+json;
+        sub_filter "UNIQUE_VERSION" "1.0.0";
+        sub_filter "APP_NAME" "OpenBot";
+
+        location = /healthz {
+          return 200 "ok\n";
+        }
+
+        location ~ /websockify$ {
+          websockify_pass unix:/tmp/vnc.sock;
+          websockify_read_timeout 5d;
+          websockify_send_timeout 5d;
+        }
+
+        location ~* ^/(browserconfig.xml|safari-pinned-tab.svg|((favicon|apple-touch-icon|android-chrome|mstile)(.*)\.(ico|png)))$ {
+          root /opt/noVNC/app/images/icons;
+        }
+
+        location = /site.webmanifest {
+          default_type application/manifest+json;
+        }
+
+        location = /service-worker.js {
+          default_type application/javascript;
+        }
+      }
+    }
+    EOF
+
+    /opt/base/bin/Xvnc :0 \
+      -desktop OpenBot \
+      -geometry "${UI_W}x${UI_H}" \
+      -depth 24 \
+      -rfbport -1 \
+      -rfbunixpath /tmp/vnc.sock \
+      -rfbunixmode 0600 \
+      -SecurityTypes None \
+      -InternalConnectionSecurityTypes None \
+      -AlwaysShared \
+      -AcceptKeyEvents \
+      -AcceptPointerEvents \
+      -AcceptSetDesktopSize \
+      -SendCutText \
+      -AcceptCutText \
+      -nolisten tcp &
+    XVNC_PID=$!
+
+    i=0
+    while [ "$i" -lt 150 ]; do
+      if /opt/base/bin/xdpyprobe :0 >/dev/null 2>&1; then
+        break
+      fi
+      kill -0 "$XVNC_PID" 2>/dev/null || { echo "Xvnc exited during startup." >&2; exit 1; }
+      i=$((i + 1))
+      sleep 0.1
+    done
+    /opt/base/bin/xdpyprobe :0 >/dev/null 2>&1 || { echo "Xvnc display :0 did not become ready." >&2; kill "$XVNC_PID" 2>/dev/null || true; exit 1; }
+
+    /tmp/nginx/nginx -p /tmp/nginx -e /dev/stderr -c /tmp/nginx/nginx.conf -g "daemon off;" &
+    NGINX_PID=$!
+
+    cleanup() {
+      kill "$NGINX_PID" "$XVNC_PID" 2>/dev/null || true
+      wait "$NGINX_PID" 2>/dev/null || true
+      wait "$XVNC_PID" 2>/dev/null || true
+    }
+    trap 'cleanup; exit 0' TERM INT
+
+    while kill -0 "$XVNC_PID" 2>/dev/null && kill -0 "$NGINX_PID" 2>/dev/null; do
+      sleep 2
+    done
+
+    echo "Xvnc or nginx exited unexpectedly." >&2
+    cleanup
+    exit 1
+
+  openbox-ui-rc.xml: |
+    <?xml version="1.0" encoding="UTF-8"?>
+    <openbox_config xmlns="http://openbox.org/3.4/rc">
+      <resistance>
+        <strength>10</strength>
+        <screen_edge_strength>20</screen_edge_strength>
+      </resistance>
+      <focus>
+        <focusNew>yes</focusNew>
+        <followMouse>no</followMouse>
+      </focus>
+      <placement>
+        <policy>Smart</policy>
+        <center>yes</center>
+      </placement>
+      <theme>
+        <name>Clearlooks</name>
+        <titleLayout>LMC</titleLayout>
+        <keepBorder>no</keepBorder>
+        <animateIconify>no</animateIconify>
+      </theme>
+      <desktops>
+        <number>1</number>
+        <firstdesk>1</firstdesk>
+        <popupTime>0</popupTime>
+      </desktops>
+      <resize>
+        <drawContents>yes</drawContents>
+        <popupShow>Never</popupShow>
+      </resize>
+      <margins>
+        <top>0</top>
+        <bottom>0</bottom>
+        <left>0</left>
+        <right>0</right>
+      </margins>
+      <dock>
+        <noStrut>yes</noStrut>
+      </dock>
+      <keyboard>
+        <keybind key="A-Tab">
+          <action name="NextWindow">
+            <allDesktops>no</allDesktops>
+            <finalactions>
+              <action name="Focus" />
+              <action name="Raise" />
+              <action name="Unshade" />
+            </finalactions>
+          </action>
+        </keybind>
+        <keybind key="A-S-Tab">
+          <action name="PreviousWindow">
+            <allDesktops>no</allDesktops>
+            <finalactions>
+              <action name="Focus" />
+              <action name="Raise" />
+              <action name="Unshade" />
+            </finalactions>
+          </action>
+        </keybind>
+        <keybind key="A-F4">
+          <action name="Close" />
+        </keybind>
+      </keyboard>
+      <applications>
+        <application type="normal">
+          <decor>no</decor>
+          <maximized>true</maximized>
+          <focus>yes</focus>
+        </application>
+        <application type="dialog">
+          <decor>yes</decor>
+          <position force="yes">
+            <x>center</x>
+            <y>center</y>
+          </position>
+          <focus>yes</focus>
+        </application>
+      </applications>
+    </openbox_config>
+
+  start-openbot.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    umask 077
+
+    fail() {
+      echo "$*" >&2
+      exit 1
+    }
+
+    display_size() {
+      if [[ $1 =~ ^([1-9][0-9]{2,3})x([1-9][0-9]{2,3})$ ]] &&
+        [ "${BASH_REMATCH[1]}" -ge 640 ] && [ "${BASH_REMATCH[1]}" -le 2576 ] &&
+        [ "${BASH_REMATCH[2]}" -ge 480 ] && [ "${BASH_REMATCH[2]}" -le 2576 ]; then
+        echo "$1"
+        return
+      fi
+      [ -z "$1" ] || echo "OPENBOT_DISPLAY_SIZE is not WIDTHxHEIGHT from 640x480 to 2576x2576. The display is 1280x800." >&2
+      echo 1280x800
+    }
+
+    user_namespace_hint() {
+      case "$1" in
+      *uid_map*)
+        echo "A host setting that restricts unprivileged user namespaces, such as kernel.apparmor_restrict_unprivileged_userns, can cause this."
+        ;;
+      *"Permission denied"*)
+        echo "An AppArmor policy of the host or of Docker can cause this, also when the container has the seccomp profile."
+        ;;
+      *"No space left on device"*)
+        echo "The host setting user.max_user_namespaces can be 0."
+        ;;
+      *)
+        echo "The host setting kernel.unprivileged_userns_clone or AppArmor userns restrictions can cause this."
+        ;;
+      esac
+    }
+
+    [ "$(id -u)" -ne 0 ] || fail "Run the OpenBot image as its own user, not as root."
+    [ -w "$HOME" ] || fail "User $(id -u) cannot write to $HOME. Give the data volume to that user: chown -R $(id -u):$(id -g) <folder>"
+    user_namespace_error=$(unshare --user --map-root-user true 2>&1) ||
+      fail "OpenBot cannot make a user namespace for the Electron sandbox (${user_namespace_error:-no error text}). $(user_namespace_hint "$user_namespace_error") Do not use seccomp=unconfined, --privileged or --no-sandbox. See https://github.com/openbot-hub/openbot/blob/main/docs/docker.md#user-namespace-check"
+
+    mkdir -p "$XDG_RUNTIME_DIR"
+    chmod 0700 "$XDG_RUNTIME_DIR"
+    rm -f "$XDG_RUNTIME_DIR/control.sock"
+
+    session=$(dbus-launch --sh-syntax)
+    eval "$session"
+
+    # Wait for the Xvnc sidecar to expose DISPLAY=:0 via /tmp/.X11-unix/X0.
+    for _ in $(seq 1 600); do
+      xdpyinfo -display :0 >/dev/null 2>&1 && break
+      sleep 0.1
+    done
+    xdpyinfo -display :0 >/dev/null 2>&1 || fail "The Xvnc display :0 did not become ready."
+
+    DISPLAY=:0 hsetroot -solid '#0b0d0e' >/dev/null 2>&1 || true
+    (
+      failures=0
+      while [ "$failures" -lt 5 ] && xdpyinfo -display :0 >/dev/null 2>&1; do
+        started=$SECONDS
+        DISPLAY=:0 openbox --config-file /etc/openbot/openbox-ui-rc.xml >/dev/null 2>&1 || true
+        if [ $((SECONDS - started)) -lt 10 ]; then failures=$((failures + 1)); else failures=0; fi
+        sleep 1
+      done
+    ) </dev/null &
+
+    # Start isolated virtual display :1 for agent browser and Computer Use (never touch X0).
+    rm -f /tmp/.X1-lock /tmp/.X11-unix/X1
+    (Xvfb :1 -screen 0 "$(display_size "${OPENBOT_DISPLAY_SIZE:-}")x24" -nolisten tcp -wr -noreset >/dev/null 2>&1 &)
+    for _ in $(seq 1 100); do
+      xdpyinfo -display :1 >/dev/null 2>&1 && break
+      sleep 0.1
+    done
+    xdpyinfo -display :1 >/dev/null 2>&1 || fail "The virtual agent display :1 did not start."
+    xsetroot -display :1 -cursor_name left_ptr || true
+    (DISPLAY=:1 bash /opt/OpenBot/app/resources/hosting/openbot-desktop </dev/null &)
+
+    state="$HOME/.config/openbot-container"
+    keyrings="$HOME/.local/share/keyrings"
+    mkdir -p "$state" "$keyrings"
+    if [ ! -s "$state/keyring-password" ] && [ -e "$keyrings/login.keyring" ]; then
+      fail "The keyring exists, but its password file $state/keyring-password is missing."
+    fi
+    if [ ! -s "$state/keyring-password" ]; then
+      temporary=$(mktemp "$state/keyring-password.XXXXXX")
+      head -c 32 /dev/urandom | base64 | tr -d '\n' >"$temporary"
+      mv -f "$temporary" "$state/keyring-password"
+    fi
+    printf login >"$keyrings/default"
+    unlocked=$(gnome-keyring-daemon --unlock --components=secrets <"$state/keyring-password")
+    eval "$unlocked"
+    started=$(gnome-keyring-daemon --start --components=secrets)
+    eval "$started"
+    export GNOME_KEYRING_CONTROL
+
+    chromium=()
+    shm=$(df --output=size -k /dev/shm 2>/dev/null | tail -n 1 | tr -d ' ') || shm=0
+    [ "${shm:-0}" -ge 1048576 ] 2>/dev/null || chromium+=(--disable-dev-shm-usage)
+
+    export DISPLAY=:0 OPENBOT_AGENT_DISPLAY=:1 OPENBOT_DISABLE_GPU=1
+    unset OPENBOT_SERVER || true
+    echo "$$" >"$XDG_RUNTIME_DIR/openbot.pid"
+    exec /opt/OpenBot/app/openbot --password-store=gnome-libsecret "${chromium[@]}"
+
