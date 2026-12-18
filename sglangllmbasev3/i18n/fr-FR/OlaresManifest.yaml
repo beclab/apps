@@ -1,0 +1,45 @@
+metadata:
+  description: "À l’installation, choisissez un modèle Hugging Face au format Safetensors pour SGLang à l’aide des variables d’environnement."
+  title: Base du moteur SGLang
+
+spec:
+  upgradeDescription: |
+    SGLang passe de v0.5.23 à v1.0.0 avec l’image NVIDIA CUDA 13 `lmsysorg/sglang:v1.0.0`. Cette version prend en charge Kimi-K3.1-Pro et Nemotron-3-Embed et corrige la perte ou la fusion d’appels d’outils dans plusieurs analyseurs en mode streaming.
+
+    Vérifiez vos `ENGINE_ARGS` avant la mise à niveau. Les options supprimées de la série 0.5 peuvent empêcher le démarrage. Remplacez `--disable-cuda-graph` par `--disable-decode-cuda-graph --disable-prefill-cuda-graph`. Pour `--tool-call-parser`, remplacez `qwen25` par `qwen` ou `glm45` par `glm`. Les opérations d’administration, comme le chargement d’adaptateurs LoRA, nécessitent une clé API d’administration distincte. [Notes de version](https://github.com/sgl-project/sglang/releases/tag/v1.0.0#upgrading-from-05)
+
+    La console de modèles (llm-init) passe de v1.5.0 à v1.7.29. La mise à niveau copie les paramètres et l’état d’exécution de la console dans `appCommon/llm-init-run/<release>`. Les modèles téléchargés restent dans `appCommon/huggingface`.
+
+  fullDescription: |
+    **NOTE IMPORTANTE**
+    Cette app est un modèle et ne peut pas être utilisée seule. Pour l'utiliser, définissez les variables d'environnement ci-dessous pour connecter un modèle spécifique.
+
+    **Guide de configuration des variables d'environnement**
+    - `MODEL_SOURCE` : `hf://<repo>`. Source HuggingFace pour télécharger votre modèle, par ex. `hf://openai/gpt-oss-20b`. Utilisez un dépôt contenant des fichiers de poids `.safetensors`. Ajoutez éventuellement `--include <file>` ou `--revision <sha>`.
+    - `MODEL_NAME` : `owner/repo`. Nom de votre modèle — la chaîne après `hf://` dans `MODEL_SOURCE`, par ex. `openai/gpt-oss-20b`. Aussi utilisé comme alias OpenAI et `--model-path` SGLang.
+    - `MODEL_MODE` : `chat` ou `embedding`. Utilisez `chat` pour les modèles conversationnels ; pour embedding, le chart ajoute automatiquement `--is-embedding`.
+    - `MODEL_SUPPORTS` : Capacités du modèle (Vision / Tools / Thinking / None). Choisissez ce que votre modèle prend en charge.
+    - `ENGINE_ARGS` : `--context-length 65536 --mem-fraction-static 0.85 --chunked-prefill-size 4096 --reasoning-parser gpt-oss --tool-call-parser gpt-oss`. Flags CLI SGLang supplémentaires. Séparez plusieurs paires `--key value` par des espaces. Ajustez `--reasoning-parser` et `--tool-call-parser` à votre famille de modèles. Voir https://docs.sglang.io/docs/advanced_features/server_arguments.
+    - `LOG_LEVEL` : `debug`, `info`, `warn` ou `error`. Niveau de log du conteneur llm-init.
+    - `SGLANG_REQUIRED_GPU_MEMORY` : `8Gi`, `8192` ou `8192Mi`. Mémoire modèle nécessaire. Sur NVIDIA, définit `nvidia.com/gpumem` en MiB ; sur Spark, la mémoire du pod.
+
+    **Fonctionnement**
+    D'abord, `llm-init` télécharge votre modèle et le prépare, puis SGLang commence à servir le modèle quand il est prêt. Les deux parties tournent dans des Deployments séparés mais partagent le cache HF et l'état d'exécution via le stockage App Common.
+
+    **Stack**
+    - **SGLang** (port 30000) : exécute le modèle et sert les requêtes API
+    - **llm-init** (port 8090) : télécharge le modèle, affiche la progression et fournit l'API OpenAI, en proxy vers SGLang
+
+    **Modes accélérateur**
+    | Mode           | Périphérique      | Détails                                                              |
+    |----------------|-------------------|----------------------------------------------------------------------|
+    | `nvidia`       | GPU (CUDA)        | Définir `SGLANG_REQUIRED_GPU_MEMORY` ; régler `--mem-fraction-static` dans ENGINE_ARGS |
+    | `nvidia-gb10`  | GPU (Spark)       | Comme ci-dessus, mais la mémoire est gérée par le pod                |
+
+    **Stockage des modèles**
+    Tous les fichiers modèle sont stockés dans le dossier partagé `appCommon/huggingface`, monté comme `/cache/hf/hub`. Des apps similaires utilisent cet emplacement pour les modèles.
+
+    **Conseils ressources**
+    - CPU, RAM et GPU s'autoconfigurent selon le chart ; les réglages disque sont fixes.
+    - Le chargement de grands modèles dans SGLang peut prendre plusieurs minutes. Gardez l'app Running jusqu'à ce qu'elle soit prête.
+    - SGLang excelle au prefix caching et à la sortie structurée (JSON, tool calls, agents) ; le prefix caching est activé par défaut.
