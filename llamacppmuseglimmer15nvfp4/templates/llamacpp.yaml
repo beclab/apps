@@ -1,0 +1,147 @@
+{{- $oe := .Values.olaresEnv | default dict -}}
+{{- $modelName := $oe.MODEL_NAME | default "" -}}
+{{- $engineArgs := include "llamacppmuseglimmer15nvfp4.engineArgs" ($oe.ENGINE_ARGS | default "") -}}
+{{- $modelMode := $oe.MODEL_MODE | default "" -}}
+{{- if and (eq $modelMode "embedding") (not (contains "--embedding" $engineArgs)) -}}
+{{- $engineArgs = trim (printf "%s --embedding" $engineArgs) -}}
+{{- end -}}
+{{- $cpuRequest := trim ($oe.LLAMACPP_CPU_REQUEST | default "200m") -}}
+{{- $memRequest := trim ($oe.LLAMACPP_MEMORY_REQUEST | default "7Gi") -}}
+{{- $cpuLimit := trim ($oe.LLAMACPP_CPU_LIMIT | default "6") -}}
+{{- $memLimit := trim ($oe.LLAMACPP_MEMORY_LIMIT | default "48Gi") -}}
+{{- $gpuMiB := include "llmbase.gpuMiB" ($oe.LLAMACPP_REQUIRED_GPU_MEMORY | default "4096") -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appData .Release.Name -}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: '{{ .Release.Name }}'
+  namespace: '{{ .Release.Namespace }}'
+  labels:
+    io.kompose.service: llamacpp
+  annotations:
+    applications.app.bytetrade.io/gpu-inject: "llamacpp"
+spec:
+  replicas: {{ .Values.workloads.llamacppmuseglimmer15nvfp4.replicaCount }}
+  selector:
+    matchLabels:
+      io.kompose.service: llamacpp
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        io.kompose.network/chrome-default: "true"
+        io.kompose.service: llamacpp
+    spec:
+      restartPolicy: Always
+      volumes:
+        - name: hf-cache
+          hostPath:
+            path: "{{ .Values.userspace.appCommon }}/huggingface"
+            type: DirectoryOrCreate
+        - name: run-state
+          hostPath:
+            path: "{{ $runStateHostPath }}"
+            type: DirectoryOrCreate
+        - name: wrappers
+          configMap:
+            name: llm-init-wrappers
+            defaultMode: 0555
+        - name: runtime-cache
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/engine-cache"
+            type: DirectoryOrCreate
+      initContainers:
+        - name: init-runtime
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          command: ["sh", "-ec", "chown 1000:1000 /runtime-cache"]
+          volumeMounts:
+            - name: runtime-cache
+              mountPath: /runtime-cache
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+      containers:
+        - name: llamacpp
+          image: ghcr.io/ggml-org/llama.cpp@sha256:57effefde3f8ad26086d67929dca69635b6eade4ae71329528b62dbdd5752f08
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/llm-init/wrappers/llamacpp.sh"]
+          env:
+            - name: ENGINE_KIND
+              value: llamacpp
+            - name: WRAPPER_COMMON
+              value: /run/llm-init/wrappers/common.sh
+            - name: MODEL_NAME
+              value: "{{ $modelName }}"
+            - name: MODEL_MODE
+              value: "{{ $modelMode }}"
+            - name: LLAMACPP_PORT
+              value: "8081"
+            - name: WAIT_TIMEOUT
+              value: "21600"
+            - name: ENGINE_ARGS
+              value: "{{ $engineArgs }}"
+            - name: OLARES_GPU_MODE
+              value: "nvidia"
+            - name: HF_HUB_CACHE
+              value: /cache/hf/hub
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: PGID
+              value: "1000"
+            - name: PUID
+              value: "1000"
+            - name: TZ
+              value: Etc/UTC
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8081
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          ports:
+            - name: llamacpp
+              containerPort: 8081
+          volumeMounts:
+            - name: runtime-cache
+              mountPath: /runtime-cache
+            - name: hf-cache
+              mountPath: /cache/hf/hub
+              readOnly: true
+            - name: run-state
+              mountPath: /run/llm-init
+              readOnly: true
+            - name: wrappers
+              mountPath: /llm-init/wrappers
+              readOnly: true
+          resources:
+            requests:
+              cpu: "{{ $cpuRequest }}"
+              memory: "{{ $memRequest }}"
+              nvidia.com/gpumem: {{ $gpuMiB }}
+            limits:
+              cpu: "{{ $cpuLimit }}"
+              memory: "{{ $memLimit }}"
+              nvidia.com/gpumem: {{ $gpuMiB }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llamacpp
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: llamacpp
+spec:
+  selector:
+    io.kompose.service: llamacpp
+  ports:
+    - name: llamacpp
+      port: 8081
+      targetPort: 8081
+  type: ClusterIP
