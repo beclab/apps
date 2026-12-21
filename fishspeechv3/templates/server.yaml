@@ -25,6 +25,13 @@ spec:
     spec:
       initContainers:
         - name: migrate-appcache-to-appdata
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/beclab/busybox:1.37"
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
@@ -34,52 +41,31 @@ spec:
               SOURCE=/old-data
               DEST=/new-data
               MARKER="${DEST}/.migration_from_appcache_done"
-              if [ -f "$MARKER" ]; then echo "[migrate] marker present, skip."; exit 0; fi
-              if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-                echo "[migrate] appData already has data, skip."
-                echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                exit 0
+              PENDING="$DEST/.migration_from_appcache_pending"
+              [ ! -f "$MARKER" ] || exit 0
+              if [ ! -f "$PENDING" ]; then
+                contents=$(ls -A "$DEST")
+                if [ -n "$contents" ]; then
+                  echo "Using existing appData" > "$MARKER"
+                  exit 0
+                fi
+                echo "Migrating appCache" > "$PENDING"
               fi
-              if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-                echo "[migrate] copying appCache -> appData..."
-                cp -a "$SOURCE"/. "$DEST"/
-                echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                echo "[migrate] done; legacy appCache left intact for rollback."
-              else
-                echo "[migrate] no legacy data, fresh install."
-                echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              fi
+              # An interrupted copy resumes before the application starts.
+              # Refuse unreadable source directories and keep the source intact.
+              ls -A "$SOURCE" > /dev/null
+              for entry in "$SOURCE"/* "$SOURCE"/.[!.]* "$SOURCE"/..?*; do
+                [ -e "$entry" ] || [ -L "$entry" ] || continue
+                case ${entry##*/} in .migration_from_appcache_done|.migration_from_appcache_pending) continue;; esac
+                cp -R "$entry" "$DEST/"
+              done
+              mv "$PENDING" "$MARKER"
           volumeMounts:
             - name: data-legacy
               mountPath: /old-data
               readOnly: true
             - name: data
               mountPath: /new-data
-        - name: init-chmod-data
-          image: 'docker.io/beclab/aboveos-busybox:1.37.0'
-          command:
-            - sh
-            - '-c'
-            - |
-              chown -R 1000:1000 /app-checkpoints /app-references /app-data-root /tmp-gradio /app-cache
-              chmod -R 755 /app-checkpoints /app-references /app-data-root /tmp-gradio /app-cache
-          resources: {}
-          volumeMounts:
-            - name: checkpoints
-              mountPath: /app-checkpoints
-            - name: references
-              mountPath: /app-references
-            - name: data
-              mountPath: /app-data-root
-            - name: output
-              mountPath: /tmp-gradio
-            - name: app-cache
-              mountPath: /app-cache
-          terminationMessagePath: /dev/termination-log
-          terminationMessagePolicy: File
-          imagePullPolicy: IfNotPresent
-          securityContext:
-            runAsUser: 0
       containers:
       - name: fishspeech
         image: "docker.io/beclab/harveyff-fishaudio-fish-speech:webui-cuda-cu129-20260422"
@@ -252,9 +238,8 @@ spec:
        replaces the bespoke harveyff-hf-downloader Job. */ -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $hfToken := $oe.HF_TOKEN | default "" -}}
-{{- /* Per-release run-state hostPath so concurrent clones on the same node do
-       not collide on the sentinel. */ -}}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name -}}
+{{- /* Per-release run-state in Common so clones do not collide on the sentinel. */ -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -277,36 +262,98 @@ spec:
     spec:
       restartPolicy: Always
       volumes:
+        - name: legacy-run-state
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
+            type: DirectoryOrCreate
         # Shared cross-app HF Hub cache (App Common); image bakes HF_HUB_CACHE=/cache/hf/hub.
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
             type: DirectoryOrCreate
-        # Per-release sentinel / run-state dir (App Cache).
+        # Per-release sentinel / run-state dir (Common).
         - name: run-state
           hostPath:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
       initContainers:
-        # hostPath dirs are created root-owned; llm-init runs as UID 1000.
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
+        - name: migrate-run-state
+          image: docker.io/beclab/llm-init:v1.7.21
           command:
-            - sh
+            - python3
+            - -I
             - -c
-            - "chown 1000:1000 /cache/hf/hub /run/llm-init || true"
+            - |
+              import json, os, shutil, stat
+              from pathlib import Path
+
+              src = Path('/legacy-run-state')
+              dst = Path('/run/llm-init')
+              card = 'model-spec.json'
+              if card in os.listdir(dst):
+                  raise SystemExit(0)
+              # Listing errors must not look like an empty installation.
+              if card not in os.listdir(src):
+                  raise SystemExit(0)
+
+              def copy(source, target):
+                  for entry in source.iterdir():
+                      mode = entry.lstat().st_mode
+                      new = target / entry.name
+                      if stat.S_ISDIR(mode):
+                          new.mkdir()
+                          copy(entry, new)
+                      elif stat.S_ISREG(mode):
+                          shutil.copyfile(entry, new)
+                      else:
+                          raise SystemExit(f'Unsupported legacy entry: {entry.name}')
+
+              # Use a clean private staging area on each attempt. Publish the card last.
+              stage = dst / '.legacy-migration'
+              if os.path.lexists(stage):
+                  shutil.rmtree(stage)
+              stage.mkdir(mode=0o700)
+              copy(src, stage)
+              payload = json.loads((stage / card).read_bytes())
+              if not isinstance(payload, dict) or not payload:
+                  raise SystemExit('Invalid legacy model card. Check the saved settings before retrying.')
+              def publish(source, target):
+                  for item in source.iterdir():
+                      if item == stage / card:
+                          continue
+                      dest = target / item.name
+                      if not os.path.lexists(dest):
+                          os.replace(item, dest)
+                      elif item.is_dir() and dest.is_dir() and not dest.is_symlink():
+                          publish(item, dest)
+                      elif dest.is_symlink() or item.is_dir() != dest.is_dir():
+                          raise SystemExit(f'Conflicting runtime path: {dest.name}')
+
+              publish(stage, dst)
+              os.replace(stage / card, dst / card)
+              shutil.rmtree(stage)
           volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
+            - name: legacy-run-state
+              mountPath: /legacy-run-state
+              readOnly: true
             - name: run-state
               mountPath: /run/llm-init
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+        # hostPath dirs are created root-owned; llm-init runs as UID 1000.
       containers:
         - name: llm-init
           # v1.3.1: nullengine download-only, default LFS (hf_xet off unless
           # HF_ENABLE_XET=true) for stable download memory.
-          image: docker.io/beclab/llm-init:v1.7.12
+          image: docker.io/beclab/llm-init:v1.7.21
           imagePullPolicy: IfNotPresent
           env:
             # Empty ENGINE_KIND selects download-only mode (nullengine).
@@ -362,6 +409,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /cache/hf/hub/.locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:
