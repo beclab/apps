@@ -17,7 +17,7 @@
 {{- $logLevel := $oe.LOG_LEVEL | default "debug" -}}
 {{- $hfEndpoint := $oe.HF_ENDPOINT | default "" -}}
 {{- $hfToken := $oe.HF_TOKEN | default "" -}}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -40,8 +40,15 @@ spec:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: llm-init
     spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
       restartPolicy: Always
       volumes:
+        - name: legacy-run-state
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
+            type: DirectoryOrCreate
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
@@ -51,19 +58,77 @@ spec:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
       initContainers:
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
+        - name: migrate-run-state
+          image: docker.io/beclab/llm-init:v1.7.21
           command:
-            - sh
+            - python3
+            - -I
             - -c
-            - "mkdir -p /cache/hf/hub/.locks && chown -R 1000:1000 /cache/hf/hub /run/llm-init || true"
+            - |
+              import json, os, shutil, stat
+              from pathlib import Path
+
+              src = Path('/legacy-run-state')
+              dst = Path('/run/llm-init')
+              card = 'model-spec.json'
+              if card in os.listdir(dst):
+                  raise SystemExit(0)
+              # Listing errors must not look like an empty installation.
+              if card not in os.listdir(src):
+                  raise SystemExit(0)
+
+              def copy(source, target):
+                  for entry in source.iterdir():
+                      mode = entry.lstat().st_mode
+                      new = target / entry.name
+                      if stat.S_ISDIR(mode):
+                          new.mkdir()
+                          copy(entry, new)
+                      elif stat.S_ISREG(mode):
+                          shutil.copyfile(entry, new)
+                      else:
+                          raise SystemExit(f'Unsupported legacy entry: {entry.name}')
+
+              # Use a clean private staging area on each attempt. Publish the card last.
+              stage = dst / '.legacy-migration'
+              if os.path.lexists(stage):
+                  shutil.rmtree(stage)
+              stage.mkdir(mode=0o700)
+              copy(src, stage)
+              payload = json.loads((stage / card).read_bytes())
+              if not isinstance(payload, dict) or not payload:
+                  raise SystemExit('Invalid legacy model card. Check the saved settings before retrying.')
+              def publish(source, target):
+                  for item in source.iterdir():
+                      if item == stage / card:
+                          continue
+                      dest = target / item.name
+                      if not os.path.lexists(dest):
+                          os.replace(item, dest)
+                      elif item.is_dir() and dest.is_dir() and not dest.is_symlink():
+                          publish(item, dest)
+                      elif dest.is_symlink() or item.is_dir() != dest.is_dir():
+                          raise SystemExit(f'Conflicting runtime path: {dest.name}')
+
+              publish(stage, dst)
+              os.replace(stage / card, dst / card)
+              shutil.rmtree(stage)
           volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
+            - name: legacy-run-state
+              mountPath: /legacy-run-state
+              readOnly: true
             - name: run-state
               mountPath: /run/llm-init
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
       containers:
         - name: llm-init
           image: docker.io/beclab/llm-init:v1.7.21
@@ -123,6 +188,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /prepare/locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:
