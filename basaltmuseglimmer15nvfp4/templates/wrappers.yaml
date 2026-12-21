@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-init-wrappers
+  namespace: {{ .Release.Namespace }}
+data:
+  basalt.sh: |
+    #!/bin/sh
+    set -eu
+    set -f
+    ENGINE=basalt
+    helper=$(mktemp)
+    until cp "$WRAPPER_COMMON" "$helper" 2>/dev/null && test -s "$helper"; do sleep 3; done
+    . "$helper"
+    rm -f "$helper"
+    wait_for_sentinel
+    wait_for_engine_args_handoff
+
+    basalt --version
+
+    run_basalt() {
+        load_engine_args_from_handoff
+        pack=$(read_model_path)
+        if [ -d "$pack" ]; then pack="$pack/Muse-Glimmer-1.5-30B-NVFP4.basalt"; fi
+        case "$pack" in /cache/hf/hub/*) ;; *) log "unexpected model path"; exit 1 ;; esac
+        if [ ! -s "$pack" ]; then log "missing $(basename "$pack")"; exit 1; fi
+        vision=""
+        case ",$MODEL_SUPPORTS," in *,vision,*) vision=', "vision": "dynamic"' ;; esac
+        mkdir -p /data/logs
+        # The JSON is built from fixed keys plus two values the chart validates (path under the HF cache, model id).
+        cat > /data/basalt_config.json <<EOF
+    {
+      "version": 2,
+      "models": [{ "model": "$pack", "alias": "$MODEL_NAME", "gpu": "0"$vision }],
+      "server": { "host": "0.0.0.0", "port": $BASALT_PORT, "allowed-host": ["strata"], "totals-file": "off" }
+    }
+    EOF
+        log "basalt_config.json: $(tr -d '\n' < /data/basalt_config.json)"
+        # The preset contains plain tokens. Do not evaluate shell expressions.
+        set -- $ENGINE_ARGS
+        exec basalt serve --config /data/basalt_config.json "$@"
+    }
+
+    supervise_engine run_basalt "$@"

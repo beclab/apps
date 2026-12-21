@@ -1,0 +1,141 @@
+{{- $oe := .Values.olaresEnv | default dict -}}
+{{- $modelName := $oe.MODEL_NAME | default "" -}}
+{{- $modelSupports := $oe.MODEL_SUPPORTS | default "" -}}
+{{- $engineArgs := include "basaltmuseglimmer15nvfp4.engineArgs" ($oe.ENGINE_ARGS | default "") -}}
+{{- $modelMode := $oe.MODEL_MODE | default "" -}}
+{{- $cpuRequest := trim ($oe.BASALT_CPU_REQUEST | default "800m") -}}
+{{- $memRequest := trim ($oe.BASALT_MEMORY_REQUEST | default "8Gi") -}}
+{{- $cpuLimit := trim ($oe.BASALT_CPU_LIMIT | default "8") -}}
+{{- $memLimit := trim ($oe.BASALT_MEMORY_LIMIT | default "40Gi") -}}
+{{- $gpuMiB := include "llmbase.gpuMiB" ($oe.BASALT_REQUIRED_GPU_MEMORY | default "23808Mi") -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appData .Release.Name -}}
+{{- $dataHostPath := printf "%s/basalt-data/%s" .Values.userspace.appData .Release.Name -}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: '{{ .Release.Name }}'
+  namespace: '{{ .Release.Namespace }}'
+  labels:
+    io.kompose.service: strata
+  annotations:
+    applications.app.bytetrade.io/gpu-inject: "basalt"
+spec:
+  replicas: {{ .Values.workloads.basaltmuseglimmer15nvfp4.replicaCount }}
+  selector:
+    matchLabels:
+      io.kompose.service: strata
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        io.kompose.network/chrome-default: "true"
+        io.kompose.service: strata
+      annotations:
+        checksum/wrappers: {{ include (print $.Template.BasePath "/wrappers.yaml") . | sha256sum }}
+    spec:
+      restartPolicy: Always
+      terminationGracePeriodSeconds: 60
+      volumes:
+        - name: hf-cache
+          hostPath:
+            path: "{{ .Values.userspace.appCommon }}/huggingface"
+            type: DirectoryOrCreate
+        - name: run-state
+          hostPath:
+            path: "{{ $runStateHostPath }}"
+            type: DirectoryOrCreate
+        - name: basalt-data
+          hostPath:
+            path: "{{ $dataHostPath }}"
+            type: DirectoryOrCreate
+        - name: wrappers
+          configMap:
+            name: llm-init-wrappers
+            defaultMode: 0555
+      initContainers:
+        - name: init-chown
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          command: ["sh", "-c", "chown 1000:1000 /data"]
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: basalt-data
+              mountPath: /data
+      containers:
+        - name: basalt
+          image: docker.io/beclab/basalt:0.10.0-cuda13
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/llm-init/wrappers/basalt.sh"]
+          env:
+            - name: ENGINE_KIND
+              value: strata
+            - name: WRAPPER_COMMON
+              value: /run/llm-init/wrappers/common.sh
+            - name: MODEL_NAME
+              value: "{{ $modelName }}"
+            - name: MODEL_MODE
+              value: "{{ $modelMode }}"
+            - name: MODEL_SUPPORTS
+              value: "{{ $modelSupports }}"
+            - name: BASALT_PORT
+              value: "8080"
+            - name: WAIT_TIMEOUT
+              value: "21600"
+            - name: ENGINE_ARGS
+              value: "{{ $engineArgs }}"
+            - name: OLARES_GPU_MODE
+              value: "nvidia"
+            - name: HOME
+              value: /data
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: TZ
+              value: Etc/UTC
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "curl -fsS --max-time 4 http://127.0.0.1:8080/health | grep -q '\"loaded\": *true'"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
+          ports:
+            - name: basalt
+              containerPort: 8080
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /cache/hf/hub
+              readOnly: true
+            - name: run-state
+              mountPath: /run/llm-init
+              readOnly: true
+            - name: basalt-data
+              mountPath: /data
+            - name: wrappers
+              mountPath: /llm-init/wrappers
+              readOnly: true
+          resources:
+            requests:
+              cpu: "{{ $cpuRequest }}"
+              memory: "{{ $memRequest }}"
+              nvidia.com/gpumem: {{ $gpuMiB }}
+            limits:
+              cpu: "{{ $cpuLimit }}"
+              memory: "{{ $memLimit }}"
+              nvidia.com/gpumem: {{ $gpuMiB }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: strata
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: strata
+spec:
+  selector:
+    io.kompose.service: strata
+  ports:
+    - name: basalt
+      port: 8080
+      targetPort: 8080
+  type: ClusterIP
