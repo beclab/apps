@@ -1,4 +1,4 @@
-﻿---
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,27 +18,137 @@ spec:
       labels:
         app: nuq-postgres
     spec:
+      # Earlier versions ran Postgres as UID 999. Its data directory is copied to
+      # a staging area by UID 999, made readable there, and copied back as the
+      # app user; the original is kept beside it as pgdata.root-owned-backup.
       initContainers:
-        - name: init-permissions
+        - name: export-legacy-pgdata
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           command:
             - sh
-            - "-c"
+            - -c
             - |
-              echo "[Init] Fixing permissions on /var/lib/postgresql/data..."
-              mkdir -p /var/lib/postgresql/data
-              chown -R 999:999 /var/lib/postgresql/data
-              chmod 700 /var/lib/postgresql/data
+              set -e
+              src=/data/pgdata
+              [ ! -L "$src" ] || exit 1
+              [ -d "$src" ] || exit 0
+              owner=$(stat -c %u "$src")
+              [ "$owner" = "$(id -u)" ] || exit 0
+              test -s "$src/PG_VERSION"
+              rm -rf /stage/pgdata
+              set -o pipefail
+              # Estimate allocated copy size from logical lengths (including sparse files).
+              kib=$(find "$src" -exec stat -c %s {} + | awk '{s+=4+4*int(($1+4095)/4096)} END {printf "%.0f",s}')
+              need=$((kib + kib / 10 + 524288))
+              check_space() {
+                free=$(df -Pk "$1" | awk 'NR==2 {print $4}')
+                if ! [ "$free" -ge "$2" ]; then
+                  echo "Migration stopped: need $2 KiB available on $1, found ${free:-unknown}. Free space and retry." >&2
+                  exit 1
+                fi
+              }
+              stage_dev=$(stat -c %d /stage)
+              data_dev=$(stat -c %d /data)
+              if [ "$stage_dev" = "$data_dev" ]; then
+                check_space /stage "$((need * 2))"
+              else
+                check_space /stage "$need"
+                check_space /data "$need"
+              fi
+              trap 'rm -rf /stage/pgdata' EXIT
+              trap 'exit 1' HUP INT TERM
+              cp -a "$src" /stage/pgdata
+              chmod -R a+rX /stage/pgdata
+              trap - EXIT
+              echo "export-legacy-pgdata: staged $src"
           volumeMounts:
             - name: nuq-data
-              mountPath: /var/lib/postgresql/data
-              subPath: pgdata
+              mountPath: /data
+            - name: pgdata-stage
+              mountPath: /stage
           securityContext:
-            runAsUser: 0
+            runAsUser: 999
+            runAsGroup: 999
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+        - name: import-legacy-pgdata
+          image: "docker.io/beclab/aboveos-busybox:1.37.0"
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              # A restart between renames can lose the emptyDir but not the staged data.
+              cd /data
+              [ ! -L pgdata ] && [ ! -L pgdata.migrating ] || exit 1
+              if [ ! -e pgdata ]; then
+                if [ -e pgdata.migrating ]; then
+                  [ -f .pgdata-copy-ready ] && [ -s pgdata.migrating/PG_VERSION ] || exit 1
+                  mv pgdata.migrating pgdata
+                else
+                  for backup in pgdata.root-owned-backup*; do
+                    [ ! -e "$backup" ] || exit 1
+                  done
+                fi
+              fi
+              rm -f .pgdata-copy-ready
+              [ -d /stage/pgdata ] || exit 0
+              # An init retry in the same Pod may still see the old export.
+              owner=$(stat -c %u pgdata)
+              [ "$owner" != 1000 ] || exit 0
+              [ "$owner" = 999 ] || exit 1
+              rm -rf /data/pgdata.migrating
+              src=/stage/pgdata
+              set -o pipefail
+              # Estimate allocated copy size from logical lengths (including sparse files).
+              kib=$(find "$src" -exec stat -c %s {} + | awk '{s+=4+4*int(($1+4095)/4096)} END {printf "%.0f",s}')
+              need=$((kib + kib / 10 + 524288))
+              check_space() {
+                free=$(df -Pk "$1" | awk 'NR==2 {print $4}')
+                if ! [ "$free" -ge "$2" ]; then
+                  echo "Migration stopped: need $2 KiB available on $1, found ${free:-unknown}. Free space and retry." >&2
+                  exit 1
+                fi
+              }
+              check_space /data "$need"
+              # After the first rename, the complete staging tree is required for recovery.
+              trap 'if [ -d /data/pgdata ]; then rm -rf /data/pgdata.migrating; rm -f .pgdata-copy-ready; fi' EXIT
+              trap 'exit 1' HUP INT TERM
+              cp -r /stage/pgdata /data/pgdata.migrating
+              chmod 700 /data/pgdata.migrating
+              test -s /data/pgdata.migrating/PG_VERSION
+              touch .pgdata-copy-ready
+              bak=/data/pgdata.root-owned-backup
+              [ -e "$bak" ] && bak="$bak.$(date +%s)"
+              mv /data/pgdata "$bak"
+              mv /data/pgdata.migrating /data/pgdata
+              rm -f .pgdata-copy-ready
+              echo "import-legacy-pgdata: /data/pgdata (original kept as $bak)"
+          volumeMounts:
+            - name: nuq-data
+              mountPath: /data
+            - name: pgdata-stage
+              mountPath: /stage
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       containers:
         - name: nuq-postgres
           image: "docker.io/beclab/harveyff-firecrawl-nuq-postgres:2.11.158"
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           env:
             - name: POSTGRES_USER
               value: "postgres"
@@ -92,6 +202,8 @@ spec:
           hostPath:
             path: {{ .Values.userspace.appData }}/nuq-postgres
             type: DirectoryOrCreate
+        - name: pgdata-stage
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
