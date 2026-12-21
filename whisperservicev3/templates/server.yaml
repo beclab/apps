@@ -4,11 +4,11 @@
        cross-app HF Hub cache (App Common, /cache/hf/hub); the engine reads them
        via HF_HUB_CACHE and gates on /readyz. The English alignment weight is a
        torchaudio (download.pytorch.org) asset whisperX pulls lazily on first
-       word-level alignment; /root/.cache is a persistent hostPath so it is
+       word-level alignment; the Torch cache uses a persistent hostPath so it is
        downloaded once and cached (nltk + VAD are baked into the image). */ -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $hfToken := $oe.HF_TOKEN | default "" -}}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -34,17 +34,6 @@ spec:
       labels:
         app: whisperservice
     spec:
-      initContainers:
-        - name: prepare-storage
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command: [sh, -c, 'mkdir -p /state /request-data; chown 1000:1000 /state /request-data']
-          securityContext:
-            runAsUser: 0
-          volumeMounts:
-            - name: state
-              mountPath: /state
-            - name: requests
-              mountPath: /request-data
       containers:
         - name: whisperservice
           image: "docker.io/beclab/pavelzbornik-whisperx-fastapi:0.8.0"
@@ -80,6 +69,12 @@ spec:
                   key: HF_TOKEN
             # Read the big HF models from the shared cross-app cache populated by
             # the llm-init downloader (faster-whisper + pyannote).
+            - name: XDG_CACHE_HOME
+              value: /cache/whisper
+            - name: TORCH_HOME
+              value: /cache/whisper/torch
+            - name: UV_CACHE_DIR
+              value: /tmp/whisperx-uv-cache
             - name: HF_HOME
               value: /cache/hf
             - name: HF_HUB_CACHE
@@ -102,9 +97,30 @@ spec:
                 export DEVICE=cpu COMPUTE_TYPE=int8
               fi
               uv run --no-sync python - <<'PY'
+              import os
               import pathlib
+              import shutil
               import sqlite3
               destination = pathlib.Path('/state/records.db')
+              # Recreate stops the old service before this startup step. Keep SQLite's
+              # database and journal bytes together, including any uncheckpointed WAL.
+              for suffix in ('', '-wal', '-shm', '-journal'):
+                  current = destination.with_name(destination.name + suffix)
+                  if not current.is_file() or os.access(current, os.W_OK):
+                      continue
+                  if current.is_symlink():
+                      raise RuntimeError('Refusing to replace a linked task database: ' + str(current))
+                  staged = current.with_name('.' + current.name + '.uid-migration.pending')
+                  staged.unlink(missing_ok=True)
+                  with current.open('rb') as original:
+                      fd = os.open(staged, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o600)
+                      with os.fdopen(fd, 'wb') as writable:
+                          shutil.copyfileobj(original, writable)
+                          writable.flush()
+                          os.fsync(writable.fileno())
+                  if staged.stat().st_size != current.stat().st_size:
+                      raise RuntimeError('Incomplete task database copy: ' + str(current))
+                  staged.replace(current)
               candidates = [pathlib.Path('/upgrade-backups/records.db'),
                             pathlib.Path('/legacy-data/records.db'),
                             pathlib.Path('/legacy-data/.upgrade-backups/records.db')]
@@ -148,7 +164,22 @@ spec:
             # Persistent app-local cache for the lazily-downloaded torchaudio
             # English alignment weight (and any other torch hub assets).
             - name: cache
-              mountPath: /root/.cache
+              mountPath: /cache/whisper
+            - name: cache
+              mountPath: /cache/whisper/torch
+              subPath: torch
+            - name: cache
+              mountPath: /cache/whisper/torch/hub
+              subPath: torch/hub
+            - name: cache
+              mountPath: /cache/whisper/torch/hub/checkpoints
+              subPath: torch/hub/checkpoints
+            - name: cache
+              mountPath: /app/logs
+              subPath: whisperx-logs
+            - name: cache
+              mountPath: /app/app/docs
+              subPath: whisperx-generated-docs
             - name: tmp
               mountPath: /tmp
             - name: data
@@ -222,6 +253,10 @@ spec:
     spec:
       restartPolicy: Always
       volumes:
+        - name: legacy-run-state
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
+            type: DirectoryOrCreate
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
@@ -231,19 +266,77 @@ spec:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
       initContainers:
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
+        - name: migrate-run-state
+          image: docker.io/beclab/llm-init:v1.7.21
           command:
-            - sh
+            - python3
+            - -I
             - -c
-            - "chown 1000:1000 /cache/hf/hub /run/llm-init || true"
+            - |
+              import json, os, shutil, stat
+              from pathlib import Path
+
+              src = Path('/legacy-run-state')
+              dst = Path('/run/llm-init')
+              card = 'model-spec.json'
+              if card in os.listdir(dst):
+                  raise SystemExit(0)
+              # Listing errors must not look like an empty installation.
+              if card not in os.listdir(src):
+                  raise SystemExit(0)
+
+              def copy(source, target):
+                  for entry in source.iterdir():
+                      mode = entry.lstat().st_mode
+                      new = target / entry.name
+                      if stat.S_ISDIR(mode):
+                          new.mkdir()
+                          copy(entry, new)
+                      elif stat.S_ISREG(mode):
+                          shutil.copyfile(entry, new)
+                      else:
+                          raise SystemExit(f'Unsupported legacy entry: {entry.name}')
+
+              # Use a clean private staging area on each attempt. Publish the card last.
+              stage = dst / '.legacy-migration'
+              if os.path.lexists(stage):
+                  shutil.rmtree(stage)
+              stage.mkdir(mode=0o700)
+              copy(src, stage)
+              payload = json.loads((stage / card).read_bytes())
+              if not isinstance(payload, dict) or not payload:
+                  raise SystemExit('Invalid legacy model card. Check the saved settings before retrying.')
+              def publish(source, target):
+                  for item in source.iterdir():
+                      if item == stage / card:
+                          continue
+                      dest = target / item.name
+                      if not os.path.lexists(dest):
+                          os.replace(item, dest)
+                      elif item.is_dir() and dest.is_dir() and not dest.is_symlink():
+                          publish(item, dest)
+                      elif dest.is_symlink() or item.is_dir() != dest.is_dir():
+                          raise SystemExit(f'Conflicting runtime path: {dest.name}')
+
+              publish(stage, dst)
+              os.replace(stage / card, dst / card)
+              shutil.rmtree(stage)
           volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
+            - name: legacy-run-state
+              mountPath: /legacy-run-state
+              readOnly: true
             - name: run-state
               mountPath: /run/llm-init
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
       containers:
         - name: llm-init
           image: docker.io/beclab/llm-init:v1.7.21
@@ -298,6 +391,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /prepare/locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:
