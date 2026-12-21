@@ -1,0 +1,109 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Release.Name }}-secrets
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: thingport
+    app.kubernetes.io/instance: {{ .Release.Name }}
+type: Opaque
+stringData:
+  AUTH_SECRET: {{ .Values.olaresEnv.AUTH_SECRET | quote }}
+  DATABASE_URL: {{ printf "postgresql://%s:%s@%s:%v/%s?schema=public" .Values.postgres.username (.Values.postgres.password | urlquery) .Values.postgres.host .Values.postgres.port .Values.postgres.databases.thingport | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: thingport
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: thingport
+spec:
+  replicas: {{ .Values.workloads.thingport.replicaCount }}
+  selector:
+    matchLabels:
+      io.kompose.service: thingport
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        io.kompose.service: thingport
+    spec:
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: thingport
+          image: "ghcr.io/thingport/thingport:1.10.1"
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: PUID
+              value: "1000"
+            - name: PGID
+              value: "1000"
+            - name: AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: AUTH_SECRET
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Release.Name }}-secrets
+                  key: DATABASE_URL
+            - name: FILE_STORAGE
+              value: /app/storage
+            - name: UPLOAD_MAX_MB
+              value: "512"
+            - name: SHUTDOWN_GRACE_MS
+              value: "8000"
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: 2000m
+              memory: 2Gi
+          ports:
+            - name: http
+              containerPort: 8080
+          volumeMounts:
+            - name: storage
+              mountPath: /app/storage
+          startupProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 20
+            failureThreshold: 6
+          readinessProbe:
+            tcpSocket:
+              port: http
+            periodSeconds: 10
+            failureThreshold: 6
+      restartPolicy: Always
+      volumes:
+        - name: storage
+          hostPath:
+            type: DirectoryOrCreate
+            path: '{{ .Values.userspace.appData }}'
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: thingport
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: thingport
+spec:
+  ports:
+    - name: "8080"
+      protocol: TCP
+      port: 8080
+      targetPort: 8080
+  selector:
+    io.kompose.service: thingport
