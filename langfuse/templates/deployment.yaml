@@ -1,4 +1,4 @@
-﻿{{- $langfuseDomainENV := split "," .Values.domain.langfuse -}}
+{{- $langfuseDomainENV := split "," .Values.domain.langfuse -}}
 {{- $langfuseDomain := index $langfuseDomainENV "_0" -}}
 
 # ==========================
@@ -69,9 +69,33 @@ spec:
       labels: { app: clickhouse }
     spec:
       securityContext:
-        fsGroup: 101
+        supplementalGroups: [1000]
       initContainers:
+        # The legacy server wrote private files as clickhouse (101). Share
+        # only the two platform-prepared mount roots with that process.
+        - name: prepare-clickhouse
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: "docker.io/beclab/aboveos-busybox:1.37.0"
+          command: ["sh", "-ec", "chmod 0770 /data /logs"]
+          volumeMounts:
+            - name: ch-data
+              mountPath: /data
+            - name: ch-logs
+              mountPath: /logs
         - name: check-ready
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/beclab/wait-for:0.1.0"
           args:
             - '-it'
@@ -85,6 +109,13 @@ spec:
         # Langfuse v4 requires ClickHouse >= 25.12 for lightweight updates, the
         # JSON type and full-text search; on 25.5 the schema migrations fail.
         - name: clickhouse
+          securityContext:
+            runAsUser: 101
+            runAsGroup: 101
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "clickhouse/clickhouse-server:26.4"
           imagePullPolicy: IfNotPresent
           env:
@@ -150,10 +181,63 @@ spec:
     metadata:
       labels: { app: minio }
     spec:
+      initContainers:
+        - name: import-minio
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: "docker.io/beclab/aboveos-busybox:1.37.0"
+          command: ["sh", "-ec"]
+          args:
+            - |
+              cd /storage
+              [ ! -L data ] || exit 1
+              [ ! -d data ] || exit 0
+              # Never start with an incomplete store. Retry from the read-only source.
+              rm -rf .importing
+              [ ! -e data ] || exit 1
+              src=/legacy
+              # Empty volume on a fresh installation needs no second copy.
+              if [ -n "$(ls -A /legacy)" ]; then
+                set -o pipefail
+                # Estimate allocated copy size from logical lengths (including sparse files).
+                kib=$(find "$src" -exec stat -c %s {} + | awk '{s+=4+4*int(($1+4095)/4096)} END {printf "%.0f",s}')
+                need=$((kib + kib / 10 + 524288))
+                check_space() {
+                  free=$(df -Pk "$1" | awk 'NR==2 {print $4}')
+                  if ! [ "$free" -ge "$2" ]; then
+                    echo "Migration stopped: need $2 KiB available on $1, found ${free:-unknown}. Free space and retry." >&2
+                    exit 1
+                  fi
+                }
+                check_space /storage "$need"
+              fi
+              trap 'rm -rf .importing' EXIT
+              trap 'exit 1' HUP INT TERM
+              mkdir -m 700 .importing
+              cp -R /legacy/. .importing/
+              mv .importing data
+          volumeMounts:
+            - name: minio-legacy
+              mountPath: /legacy
+              readOnly: true
+            - name: minio-data
+              mountPath: /storage
       containers:
         - name: minio
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/beclab/minio-minio:RELEASE.2025-07-23T15-54-02Z"
-          args: ["server","/data","--address",":9002","--console-address",":9003"]
+          args: ["server","/storage/data","--address",":9002","--console-address",":9003"]
           env:
             - name: MINIO_ROOT_USER
               valueFrom: { secretKeyRef: { name: langfuse-secrets, key: MINIO_ROOT_USER } }
@@ -175,9 +259,13 @@ spec:
             limits:   { cpu: "1",    memory: "1Gi" }
           volumeMounts:
             - name: minio-data
-              mountPath: /data
+              mountPath: /storage
       volumes:
         - name: minio-data
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/langfuse/docker/data/minio-uid1000"
+            type: DirectoryOrCreate
+        - name: minio-legacy
           hostPath:
             path: "{{ .Values.userspace.appData }}/langfuse/docker/data/minio"
             type: DirectoryOrCreate
@@ -220,8 +308,17 @@ spec:
       restartPolicy: OnFailure
       containers:
         - name: mc
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/beclab/minio-mc:RELEASE.2025-07-16T15-35-03Z"
           env:
+            - name: MC_CONFIG_DIR
+              value: /tmp/mc
             - name: MINIO_ROOT_USER
               valueFrom: { secretKeyRef: { name: langfuse-secrets, key: MINIO_ROOT_USER } }
             - name: MINIO_ROOT_PASSWORD
@@ -254,6 +351,13 @@ spec:
       enableServiceLinks: false
       initContainers:
         - name: check-ready
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/beclab/wait-for:0.1.0"
           args:
             - '-it'
@@ -433,6 +537,13 @@ spec:
         # Waiting on langfuse-web keeps the worker's connection pool out of the
         # way until web has finished the Postgres and ClickHouse migrations.
         - name: check-ready
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/beclab/wait-for:0.1.0"
           args:
             - '-it'
