@@ -1,0 +1,374 @@
+{{- $olaresEnv := .Values.olaresEnv | default dict -}}
+{{- $mcpEnabled := eq (toString ($olaresEnv.MCP_ENABLED | default "false")) "true" -}}
+{{- $embeddingBatchSize := "1" -}}
+{{- if hasKey $olaresEnv "EMBEDDING_BATCH_SIZE" -}}
+{{- $embeddingBatchSize = toString $olaresEnv.EMBEDDING_BATCH_SIZE | default "1" -}}
+{{- end -}}
+{{- if not (regexMatch "^[1-9][0-9]*$" $embeddingBatchSize) -}}
+{{- fail "EMBEDDING_BATCH_SIZE must be a positive integer" -}}
+{{- end -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ragflowshared
+  namespace: '{{ .Release.Namespace }}'
+spec:
+  replicas: {{ .Values.workloads.ragflowshared.replicaCount }}
+  progressDeadlineSeconds: 3600
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: &id001
+      app: ragflowshared
+  template:
+    metadata:
+      labels: *id001
+    spec:
+      initContainers:
+      - name: prepare
+        image: docker.io/infiniflow/ragflow:v1.1.0
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: conf
+          mountPath: /seed
+        resources:
+          requests:
+            memory: 64Mi
+            cpu: 50m
+          limits:
+            memory: 256Mi
+            cpu: '1'
+        command:
+        - bash
+        - -ec
+        - |
+          cp -R /ragflow/conf/. /seed/
+          cfg=/seed/service_conf.yaml.template
+          sed -i '/^mysql:$/,/^[^ ]/s/^  max_connections: 900$/  max_connections: 40/' "$cfg"
+          grep -qx '  max_connections: 40' "$cfg"
+          sed -i '/^mysql:$/,/^[^ ]/s/^  port: 3306$/  port: $MYSQL_PORT/' "$cfg"
+          grep -Fxq '  port: $MYSQL_PORT' "$cfg"
+      - name: tokenizer
+        image: docker.io/infiniflow/ragflow:v1.0.0-rc1
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: bpe
+          mountPath: /target
+        resources:
+          requests:
+            memory: 64Mi
+            cpu: 50m
+          limits:
+            memory: 256Mi
+            cpu: '1'
+        command:
+        - bash
+        - -ec
+        - |
+          # RC1 ships the same vocabulary as 1.1.0, readable by UID 1000.
+          cp /ragflow/ragflow_deps/cl100k_base.tiktoken /target/table
+          echo '223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7  /target/table' | sha256sum -c -
+
+      containers:
+      - name: bus
+        image: docker.io/library/nats:2.14.2
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: stream
+          mountPath: /data
+        resources:
+          requests:
+            memory: 128Mi
+            cpu: 100m
+          limits:
+            memory: 512Mi
+            cpu: '1'
+        command:
+        - /nats-server
+        - -a
+        - 127.0.0.1
+        - -js
+        - -sd
+        - /data
+      - name: rocks
+        image: docker.io/apache/kvrocks:2.16.0
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: rocks
+          mountPath: /data
+        resources:
+          requests:
+            memory: 256Mi
+            cpu: 150m
+          limits:
+            memory: 1024Mi
+            cpu: '1'
+        command:
+        - sh
+        - -ec
+        - umask 077; printf 'bind 127.0.0.1\nport 6379\ndir /data\nrequirepass %s\n' "$REDIS_PASSWORD" >/tmp/rocks.conf; exec kvrocks -c /tmp/rocks.conf --dir /data
+        env:
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: ragflowshared-secrets
+              key: REDIS_PASSWORD
+      - name: elastic
+        image: docker.io/beclab/elasticsearch-elasticsearch:8.11.3
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: index
+          mountPath: /usr/share/elasticsearch/data
+        resources:
+          requests:
+            memory: 1536Mi
+            cpu: 500m
+          limits:
+            memory: 3072Mi
+            cpu: '3'
+        env:
+        - name: ELASTIC_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: ragflowshared-secrets
+              key: ELASTIC_PASSWORD
+        - name: ES_JAVA_OPTS
+          value: -Xms1g -Xmx1g
+        - name: discovery.type
+          value: single-node
+        - name: xpack.security.enabled
+          value: 'true'
+        - name: xpack.security.http.ssl.enabled
+          value: 'false'
+        - name: xpack.security.transport.ssl.enabled
+          value: 'false'
+        - name: network.host
+          value: 127.0.0.1
+        - name: node.name
+          value: es01
+        - name: path.data
+          value: /usr/share/elasticsearch/data/store
+        - name: cluster.routing.allocation.disk.watermark.low
+          value: 5gb
+        - name: cluster.routing.allocation.disk.watermark.high
+          value: 3gb
+        - name: cluster.routing.allocation.disk.watermark.flood_stage
+          value: 2gb
+      - name: objects
+        image: docker.io/beclab/minio-minio:RELEASE.2023-12-20T01-00-02Z
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: objects
+          mountPath: /data
+        resources:
+          requests:
+            memory: 256Mi
+            cpu: 150m
+          limits:
+            memory: 1024Mi
+            cpu: '1'
+        command:
+        - sh
+        - -ec
+        - exec minio server --address 127.0.0.1:9000 /data/store
+        env:
+        - name: HOME
+          value: /tmp
+        - name: MINIO_ROOT_USER
+          value: rag_flow
+        - name: MINIO_ROOT_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: ragflowshared-secrets
+              key: MINIO_PASSWORD
+      - name: engine
+        image: docker.io/infiniflow/ragflow:v1.1.0
+        securityContext:
+          runAsUser: 1000
+          runAsGroup: 1000
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - name: logs
+          mountPath: /ragflow/logs
+        - name: conf
+          mountPath: /ragflow/conf
+        - name: nginx
+          mountPath: /etc/nginx/nginx.conf
+          subPath: nginx.conf
+        - name: bpe
+          mountPath: /ragflow/deps/cl100k_base.tiktoken
+          subPath: table
+          readOnly: true
+        - name: nglog
+          mountPath: /var/log/nginx
+        resources:
+          requests:
+            memory: 1024Mi
+            cpu: 600m
+          limits:
+            memory: 5120Mi
+            cpu: '3'
+        command:
+        - bash
+        - -ec
+        - |-
+          umask 077
+          for port in 9200 9000 4222 6379; do
+            until (: >/dev/tcp/127.0.0.1/$port) 2>/dev/null; do sleep 2; done
+          done
+          until (: >/dev/tcp/"$MYSQL_HOST"/"$MYSQL_PORT") 2>/dev/null; do sleep 2; done
+          exec ./entrypoint.sh
+        env:
+        - name: HOME
+          value: /tmp
+        - name: GOMAXPROCS
+          value: '3'
+        - name: GOMEMLIMIT
+          value: 3200MiB
+        - name: MYSQL_HOST
+          value: '{{ .Values.mysql.host }}'
+        - name: MYSQL_USER
+          value: '{{ .Values.mysql.username }}'
+        - name: MYSQL_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: ragflowshared-secrets
+              key: MYSQL_PASSWORD
+        - name: MYSQL_DBNAME
+          value: '{{ .Values.mysql.databases.rfshared }}'
+        - name: MYSQL_PORT
+          value: '{{ .Values.mysql.port }}'
+        - name: MINIO_USER
+          value: rag_flow
+        - name: MINIO_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: ragflowshared-secrets
+              key: MINIO_PASSWORD
+        - name: ELASTIC_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: ragflowshared-secrets
+              key: ELASTIC_PASSWORD
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: ragflowshared-secrets
+              key: REDIS_PASSWORD
+        - name: DB_TYPE
+          value: mysql
+        - name: DOC_ENGINE
+          value: elasticsearch
+        - name: RAGFLOW_MCP_ENABLED
+          value: {{ $mcpEnabled | quote }}
+        - name: RAGFLOW_MCP_HOST
+          value: 0.0.0.0
+        - name: RAGFLOW_MCP_LAUNCH_MODE
+          value: host
+        - name: RAGFLOW_MCP_JSON_RESPONSE
+          value: 'true'
+        - name: ES_HOST
+          value: 127.0.0.1
+        - name: MINIO_HOST
+          value: 127.0.0.1
+        - name: NATS_HOST
+          value: 127.0.0.1
+        - name: KVROCKS_HOST
+          value: 127.0.0.1
+        - name: HF_ENDPOINT
+          value: {{ $olaresEnv.HF_ENDPOINT | default "" | quote }}
+        - name: EMBEDDING_BATCH_SIZE
+          value: {{ $embeddingBatchSize | quote }}
+        - name: TOKENIZER_EMBEDDING_BATCH_SIZE
+          value: {{ $embeddingBatchSize | quote }}
+        - name: RAGFLOW_HOST
+          value: 127.0.0.1
+        ports:
+        - name: http
+          containerPort: 8080
+        - name: mcp
+          containerPort: 9382
+        readinessProbe:
+          exec:
+            command:
+            - sh
+            - -ec
+            - curl -fsS --max-time 2 http://127.0.0.1:9380/api/v1/system/healthz >/dev/null && curl -fsS --max-time 4 http://127.0.0.1:8080/api/v1/system/healthz | grep -q '"status":"ok"'
+          periodSeconds: 10
+          timeoutSeconds: 8
+      volumes:
+      - name: objects
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/objects'
+          type: DirectoryOrCreate
+      - name: stream
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/stream'
+          type: DirectoryOrCreate
+      - name: rocks
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/rocks'
+          type: DirectoryOrCreate
+      - name: logs
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/logs'
+          type: DirectoryOrCreate
+      - name: conf
+        emptyDir: {}
+      - name: nginx
+        configMap:
+          name: nginx
+      - name: bpe
+        emptyDir: {}
+      - name: nglog
+        emptyDir: {}
+      - name: index
+        hostPath:
+          path: '{{ .Values.userspace.appData }}/index'
+          type: DirectoryOrCreate
