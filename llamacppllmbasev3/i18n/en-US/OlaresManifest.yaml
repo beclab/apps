@@ -1,13 +1,81 @@
 metadata:
-  description: "Generic llama.cpp engine base. Pick any GGUF model at install via env."
+  description: "Generic llama.cpp engine base. Pick any GGUF model at install via env. llm-init and the inference engine share runtime state through Common and can run on different nodes."
   title: llama.cpp Engine Base
 
 spec:
   upgradeDescription: |
+    **1.2.51**
+
+    New NVIDIA clones use llama.cpp b12973 (CUDA 13) and Model Console v1.7.29.
+
     Adds Rerank to `MODEL_MODE` for ranking documents by relevance.
 
-    Upgrades Model Console (llm-init) from v1.5.0 to v1.7.29. On upgrade, existing console settings and runtime state are copied to `appCommon/llm-init-run/<release>`. Downloaded model files stay in `appCommon/huggingface`.
+    Olares prepares storage permissions. New clones use their own Common runtime directory without copying legacy Cache data. Existing clones keep their settings. Olares supplies the AMD and Intel GPU devices.
 
+    v1.2.50: Store runtime state in Common for cross-node operation. Prefer existing Common configuration; otherwise migrate local legacy Cache or initialize in Common. Retry shared helper reads during engine startup.
+
+    v1.2.48: Model Console (llm-init) updated to v1.7.21.
+
+    v1.2.47: Model Console upgrades to llm-init v1.7.19.
+
+    Chart 1.2.46 — add Intel integrated GPU mode `intel` (Panther Lake), using `server-intel-b10884`. LLAMACPP_REQUIRED_GPU_MEMORY sets shared pod memory; include model, KV cache and runtime overhead.
+
+    Chart 1.2.44 — declare the `amd-gpu` / `intel-gpu` VRAM quota so it resolves.
+    Those modes now emit the `gpu.bytetrade.io/*-gpu-memory` pod annotations,
+    fixing `requiredGPUMemory: "-1"` resolving to 0 and leaving the card dropped
+    from its own compute binding on resume.
+    NVIDIA and Spark paths unchanged.
+
+    Chart 1.2.41 — add Intel discrete GPU (`intel-gpu`) on SYCL.
+    Engine image on `intel-gpu`: `beclab/ggml-org-llama.cpp:server-intel-b10752`.
+    NVIDIA / Spark / `amd-gpu` paths unchanged.
+
+    Chart 1.2.40 — add AMD discrete GPU (`amd-gpu`) on ROCm, bump llm-init and CUDA.
+    Engine image on `amd-gpu`: `beclab/ggml-org-llama.cpp:server-rocm-b10731`.
+    NVIDIA CUDA and Spark: `server-cuda12-b10588` → `server-cuda12-b10752`.
+    llm-init: `v1.6.1` → `v1.7.1`.
+
+    Chart 1.2.39 — bump llm-init to `v1.6.1`.
+
+    **Images**
+    - llm-init: `docker.io/beclab/llm-init:v1.6.0` → `v1.6.1`.
+    - llama.cpp CUDA: unchanged at `server-cuda12-b10588`.
+
+    **Editing `ENGINE_ARGS` after installation now takes effect**
+
+    The two things 1.2.38 introduced — a gate that keeps a shared KV pool from
+    being oversold, and a capacity reading taken from the engine rather than
+    inferred from the flags — both settled their answer while llm-init was
+    starting, which is the wrong moment: on this base `ENGINE_ARGS` is editable
+    and starts out empty, so the flags a clone runs under are usually chosen
+    after the first boot, and every later change relaunches the engine in
+    place.
+
+    - Whether the pool needs accounting for is now asked per request. A clone
+      that first came up with `-np 1` and was later changed to a shared pool
+      got no gate at all until the deployment was restarted; one that went the
+      other way kept paying two tokenizer round trips for a pool the engine had
+      already taken over policing.
+    - The capacity reading is re-taken when the engine is seen back from a
+      relaunch, or when `ENGINE_ARGS` no longer matches what the standing
+      reading was measured under. Readiness alone could not see either: the
+      engine is relaunched inside the process and the health loop holds its
+      last verdict across it, so the card kept describing an engine that no
+      longer existed — and that is the number Router admits requests against.
+
+    A fresh install and a chart upgrade were never affected, because both
+    restart the process.
+
+    **Sizing `ENGINE_ARGS` on this base**
+    - `-c` is the whole KV pool, not a per-request window. With a shared cache
+      one request may occupy all of it.
+    - Leaving `-np` out selects 4 slots, sharing that pool. Set `-np 1` for a
+      single long conversation, or raise `-c` to match the width you want.
+    - `--kv-unified-per-slot N` caps what one slot may take, which the engine
+      enforces itself with a `400` naming the limit.
+    - The gate 1.2.38 introduced applies to a shared pool with more than one
+      slot and no per-slot ceiling. `-np 1`, or a per-slot ceiling, needs none
+      and gets none.
   fullDescription: |
     **IMPORTANT NOTE**  
     This app is a template and cannot be used on its own. To use it, set the environment variables below to connect a specific model.
@@ -19,7 +87,7 @@ spec:
     - `MODEL_SUPPORTS`: Model capability options (Vision / Tools / Thinking / None). Pick what your model supports. This is required.
     - `ENGINE_ARGS`: `-c 8192 -ngl all -fa on`. Extra llama.cpp options, like `-c 8192 -ngl all -fa on`. To fully use GPU, add `-ngl all`. You can also use values like `LLAMA_ARG_*=val`.
     - `LOG_LEVEL`: `debug`, `info`, `warn`, or `error`. Log level: choose from `debug`, `info`, `warn`, or `error`.
-    - `LLAMACPP_REQUIRED_GPU_MEMORY`: `8Gi`, `8192`, or `8192Mi`. Model memory needed. Accepts values like `8Gi`, `8192`, or `8192Mi`. On NVIDIA, this sets `nvidia.com/gpumem` in MiB; on Spark, sets pod memory.
+    - `LLAMACPP_REQUIRED_GPU_MEMORY`: `8Gi`, `8192`, or `8192Mi`. Model memory needed. Accepts values like `8Gi`, `8192`, or `8192Mi`. On NVIDIA, this sets `nvidia.com/gpumem` in MiB; on Spark, sets pod memory; on `amd-gpu` and `intel-gpu` declares the discrete VRAM quota through the `gpu.bytetrade.io/required-gpu-memory` pod annotation.
     
     **How It Works**
     First, `llm-init` downloads your model and gets it ready, then `llama.cpp` starts serving the model when it’s ready. These two parts run separately but share files and progress info.
@@ -33,6 +101,9 @@ spec:
     |----------------|-------------------|---------------------------------------------------------------------|
     | `nvidia`       | GPU (CUDA)        | Set `LLAMACPP_REQUIRED_GPU_MEMORY`; use `-ngl all` for full GPU use |
     | `nvidia-gb10`  | GPU (Spark)       | Like above, but memory is managed by the pod                        |
+    | `amd-gpu`      | GPU (ROCm)        | Discrete AMD (R9700 / gfx1201). Image `server-rocm-b10731`. Do not use `amd`. |
+    | `intel` | Intel integrated GPU (Panther Lake / SYCL) | `server-intel-b10884`; `-ngl all`; LLAMACPP_REQUIRED_GPU_MEMORY = shared pod memory (model + KV + runtime). |
+    | `intel-gpu`    | GPU (SYCL)        | Discrete Intel Arc (e.g. Arc Pro B70). Image `server-intel-b10752`. Use `-ngl all`. |
 
     **Model Storage**
     All model files are stored in a shared folder at `appCommon/huggingface`, mounted as `/cache/hf/hub`. All similar apps use this location for models.

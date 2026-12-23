@@ -1,42 +1,78 @@
 metadata:
-  title: llama.cpp-Engine-Basis
-  description: Allgemeine llama.cpp-Engine-Basis. Bei der Installation per Umgebungsvariable ein beliebiges GGUF-Modell wählen
+  description: "Generische llama.cpp-Engine-Basis. Beliebiges GGUF-Modell bei der Installation per Env wählen. llm-init und die Inferenz-Engine teilen den Laufzeitstatus über Common und können auf unterschiedlichen Knoten ausgeführt werden."
+  title: llama.cpp Engine Base
 
 spec:
   upgradeDescription: |
+    **1.2.51**
+
+    Neue NVIDIA-Klone verwenden llama.cpp b12973 (CUDA 13) und Model Console v1.7.29.
+
     `MODEL_MODE` bietet jetzt Rerank zum Sortieren von Dokumenten nach Relevanz.
 
-    Aktualisiert die Modellkonsole (llm-init) von v1.5.0 auf v1.7.29. Beim Upgrade werden vorhandene Konsoleneinstellungen und Laufzeitdaten nach `appCommon/llm-init-run/<release>` kopiert. Heruntergeladene Modelldateien bleiben in `appCommon/huggingface`.
+    Olares richtet die Speicherberechtigungen ein. Neue Klone nutzen ihr eigenes Laufzeitverzeichnis in Common, ohne alte Cache-Daten zu kopieren. Bestehende Klone behalten ihre Einstellungen. Olares stellt die AMD- und Intel-GPU-Geräte bereit.
 
+    v1.2.50: Der Laufzeitstatus wird in Common gespeichert, um den Betrieb über mehrere Knoten zu ermöglichen. Vorhandene Konfigurationen in Common haben Vorrang. Andernfalls wird der bisherige lokale Cache migriert oder der Status in Common initialisiert. Beim Start der Engine wird das Lesen gemeinsam genutzter Hilfsskripte bei Fehlern wiederholt.
+
+    v1.2.48: Model Console (llm-init) wurde auf v1.7.21 aktualisiert.
+
+    v1.2.47: Model Console wird auf llm-init v1.7.19 aktualisiert.
+
+    Chart 1.2.46 — add Intel integrated GPU mode `intel` (Panther Lake), using `server-intel-b10884`. LLAMACPP_REQUIRED_GPU_MEMORY sets shared pod memory; include model, KV cache and runtime overhead.
+
+    Chart 1.2.44 — das `amd-gpu` / `intel-gpu` VRAM-Kontingent deklarieren, damit es aufgelöst wird.
+    Diese Modi setzen die Pod-Annotationen `gpu.bytetrade.io/*-gpu-memory`.
+    NVIDIA- und Spark-Pfade unverändert.
+
+    Chart 1.2.39 — llm-init auf `v1.6.1` aktualisiert.
+
+    **Images**
+    - llm-init: `docker.io/beclab/llm-init:v1.6.0` → `v1.6.1`.
+    - llama.cpp: unverändert bei `server-cuda12-b10588`.
+
+    **Bearbeiten von `ENGINE_ARGS` nach der Installation wirkt jetzt**
+
+    Die beiden Neuerungen von 1.2.38 — ein Gate, das einen gemeinsamen KV-Pool vor Überverkauf schützt, und eine Kapazitätsablesung von der Engine statt aus Flags — beantworteten ihre Frage, während llm-init startete, also zum falschen Zeitpunkt: Auf dieser Basis ist `ENGINE_ARGS` editierbar und startet leer, sodass die Flags eines Clones meist nach dem ersten Boot gewählt werden und jede spätere Änderung die Engine an Ort und Stelle neu startet.
+
+    - Ob der Pool Accounting braucht, wird jetzt pro Anfrage gefragt. Ein Clone, der zuerst mit `-np 1` hochkam und später auf einen shared Pool umgestellt wurde, hatte bis zum Deployment-Neustart gar kein Gate; einer, der umgekehrt wechselte, zahlte weiter zwei Tokenizer-Roundtrips für einen Pool, den die Engine bereits selbst überwachte.
+    - Die Kapazitätsablesung wird erneut genommen, wenn die Engine nach einem Relaunch wieder sichtbar ist, oder wenn `ENGINE_ARGS` nicht mehr zu dem passt, worunter die stehende Ablesung gemessen wurde. Readiness allein sah beides nicht: die Engine wird im Prozess neu gestartet und die Health-Schleife hält ihr letztes Urteil darüber hinweg — die Karte beschrieb also eine Engine, die nicht mehr existierte, und genau diese Zahl lässt der Router für Anfragen zu.
+
+    Frische Installationen und Chart-Upgrades waren nie betroffen, weil beide den Prozess neu starten.
+
+    **`ENGINE_ARGS` auf dieser Basis dimensionieren**
+    - `-c` ist der gesamte KV-Pool, kein per-Request-Fenster. Mit shared Cache kann eine Anfrage alles belegen.
+    - Ohne `-np` werden 4 Slots gewählt und teilen diesen Pool. Setzen Sie `-np 1` für ein einzelnes langes Gespräch, oder erhöhen Sie `-c` auf die gewünschte Breite.
+    - `--kv-unified-per-slot N` begrenzt, was ein Slot nehmen darf; die Engine erzwingt das selbst mit einem `400`, der das Limit nennt.
+    - Das Gate aus 1.2.38 gilt für einen shared Pool mit mehr als einem Slot und ohne per-Slot-Ceiling. `-np 1` oder eine per-Slot-Ceiling brauchen keines und bekommen keines.
   fullDescription: |
     **WICHTIGER HINWEIS**  
-    Diese App ist eine Vorlage und kann nicht allein verwendet werden. Setzen Sie die folgenden Umgebungsvariablen, um ein bestimmtes Modell anzubinden.
+    Diese App ist eine Vorlage und kann nicht allein genutzt werden. Setzen Sie die unten stehenden Umgebungsvariablen, um ein konkretes Modell anzubinden.
 
-    **Anleitung zu den Umgebungsvariablen**
-    - `MODEL_SOURCE`: `hf://<repo> --include <file>.gguf`. Die Quelle, aus der das Modell geladen wird. Bei aufgeteilten Dateien nur den ersten Teil angeben. Bei Vision-Language-Modellen den Projektor mit einem Komma anhängen, zum Beispiel `hf://<repo> --include model.gguf,hf://<repo> --include mmproj-F16.gguf`.
-    - `MODEL_NAME`: `owner/repo:quant`. Der Name des Modells im Format `owner/repo:quant`, zum Beispiel `unsloth/Qwen3.5-2B-GGUF:UD-Q4_K_XL`. Dieser Name dient auch als OpenAI-Alias.
+    **Einrichtungsleitfaden für Umgebungsvariablen**
+    - `MODEL_SOURCE`: `hf://<repo> --include <file>.gguf`. Quelle zum Herunterladen Ihres Modells. Bei Split-Dateien nur den ersten Teil angeben; bei Vision-Language-Modellen den Projektor per Komma hinzufügen, z. B. `hf://<repo> --include model.gguf,hf://<repo> --include mmproj-F16.gguf`.
+    - `MODEL_NAME`: `owner/repo:quant`. Name Ihres Modells im Format `owner/repo:quant`, z. B. `unsloth/Qwen3.5-2B-GGUF:UD-Q4_K_XL`. Wird auch als OpenAI-Alias verwendet.
     - `MODEL_MODE`: `chat`, `embedding` oder `rerank`. Bei `embedding` fügt das Chart automatisch `--embedding` hinzu. Verwenden Sie für `rerank` ein Reranking-Modell und ergänzen Sie `ENGINE_ARGS` um `--reranking`.
-    - `MODEL_SUPPORTS`: Fähigkeitsoptionen des Modells (Vision / Tools / Thinking / None). Wählen Sie, was Ihr Modell unterstützt. Diese Angabe ist erforderlich.
-    - `ENGINE_ARGS`: `-c 8192 -ngl all -fa on`. Zusätzliche llama.cpp-Optionen, zum Beispiel `-c 8192 -ngl all -fa on`. Für die volle GPU-Nutzung `-ngl all` hinzufügen. Werte wie `LLAMA_ARG_*=val` sind ebenfalls möglich.
-    - `LOG_LEVEL`: `debug`, `info`, `warn` oder `error`. Protokollstufe. Wählen Sie `debug`, `info`, `warn` oder `error`.
-    - `LLAMACPP_REQUIRED_GPU_MEMORY`: `8Gi`, `8192` oder `8192Mi`. Benötigter Modellspeicher. Werte wie `8Gi`, `8192` oder `8192Mi` sind zulässig. Bei NVIDIA setzt dies `nvidia.com/gpumem` in MiB, bei Spark den Pod-Speicher.
+    - `MODEL_SUPPORTS`: Modellfähigkeiten (Vision / Tools / Thinking / None). Wählen Sie, was Ihr Modell unterstützt. Erforderlich.
+    - `ENGINE_ARGS`: `-c 8192 -ngl all -fa on`. Zusätzliche llama.cpp-Optionen wie `-c 8192 -ngl all -fa on`. Für volle GPU-Nutzung `-ngl all` hinzufügen. Auch Werte wie `LLAMA_ARG_*=val` möglich.
+    - `LOG_LEVEL`: `debug`, `info`, `warn` oder `error`. Log-Level: Wählen Sie zwischen `debug`, `info`, `warn` oder `error`.
+    - `LLAMACPP_REQUIRED_GPU_MEMORY`: `8Gi`, `8192` oder `8192Mi`. Benötigter Modellspeicher. Akzeptiert Werte wie `8Gi`, `8192` oder `8192Mi`. Auf NVIDIA setzt dies `nvidia.com/gpumem` in MiB; auf Spark die Pod-Memory; auf `amd-gpu` und `intel-gpu` deklariert es das diskrete VRAM-Kontingent über die Pod-Annotation `gpu.bytetrade.io/required-gpu-memory`.
 
-    **So funktioniert es**
-    Zuerst lädt `llm-init` das Modell und bereitet es vor. Danach stellt `llama.cpp` das Modell bereit, sobald es fertig ist. Beide Teile laufen getrennt, teilen sich aber Dateien und Fortschrittsinformationen.
+    **Funktionsweise**
+    Zuerst lädt `llm-init` Ihr Modell herunter und bereitet es vor, dann startet `llama.cpp` den Serving, wenn es bereit ist. Beide Teile laufen getrennt, teilen aber Dateien und Fortschrittsinformationen.
 
-    **Bestandteile**
-    - **llama.cpp**: führt das Modell aus und beantwortet API-Anfragen (Port 8081)
-    - **llm-init**: lädt das Modell, zeigt den Fortschritt und stellt die OpenAI-API auf Port 8090 bereit, die an `llamacpp` weiterleitet
+    **Stack**
+    - **llama.cpp**: Führt das Modell aus und bedient API-Anfragen (Port 8081)
+    - **llm-init**: Lädt das Modell herunter, zeigt Fortschritt und stellt die OpenAI-API auf Port 8090 bereit, mit Proxy zu `llamacpp`.
 
-    **Beschleunigermodi**
+    **Beschleuniger-Modi**
     | Modus          | Gerät             | Details                                                            |
     |----------------|-------------------|---------------------------------------------------------------------|
     | `nvidia`       | GPU (CUDA)        | `LLAMACPP_REQUIRED_GPU_MEMORY` setzen; `-ngl all` für volle GPU-Nutzung |
-    | `nvidia-gb10`  | GPU (Spark)       | Wie oben, der Speicher wird jedoch vom Pod verwaltet               |
+    | `nvidia-gb10`  | GPU (Spark)       | Wie oben, aber Speicher wird vom Pod verwaltet                        |
 
     **Modellspeicher**
-    Alle Modelldateien liegen in einem gemeinsamen Ordner unter `appCommon/huggingface`, eingehängt als `/cache/hf/hub`. Alle vergleichbaren Apps nutzen diesen Ort für Modelle.
+    Alle Modelldateien liegen im gemeinsamen Ordner `appCommon/huggingface`, gemountet als `/cache/hf/hub`. Ähnliche Apps nutzen denselben Ort für Modelle.
 
-    **Hinweise zu den Ressourcen**
-    - CPU, RAM und GPU werden anhand des Charts automatisch gesetzt; die Datenträgereinstellungen sind fest.
-    - Für die GPU setzen Sie `-ngl all` in `ENGINE_ARGS`. Verwenden Sie `-ngl all` für die vollständige GPU-Auslagerung.
+    **Ressourcentipps**
+    - CPU, RAM und GPU konfigurieren sich automatisch anhand des Charts; Disk-Einstellungen sind fest.
+    - Für die GPU `-ngl all` in `ENGINE_ARGS` setzen. `-ngl all` für volles GPU-Offload.

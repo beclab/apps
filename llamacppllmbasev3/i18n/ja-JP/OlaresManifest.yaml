@@ -1,42 +1,78 @@
 metadata:
-  title: llama.cppエンジンベース
-  description: 汎用llama.cppエンジン基盤。インストール時に環境変数で任意のGGUFモデルを選ぶ
+  description: "汎用 llama.cpp エンジンベース。インストール時に env で任意の GGUF モデルを選択. llm-init と推論エンジンは Common を介して実行状態を共有し、異なるノードで動作できます。"
+  title: llama.cpp Engine Base
 
 spec:
   upgradeDescription: |
+    **1.2.51**
+
+    新しい NVIDIA クローンは llama.cpp b12973 (CUDA 13) とモデルコンソール v1.7.29 を使用します。
+
     `MODEL_MODE` に、関連度順に文書を並べ替える Rerank を追加しました。
 
-    モデルコンソール（llm-init）を v1.5.0 から v1.7.29 に更新します。アップグレード時に既存のコンソール設定と実行状態を `appCommon/llm-init-run/<release>` にコピーします。ダウンロード済みのモデルは引き続き `appCommon/huggingface` に保存されます。
+    ストレージの権限は Olares が設定します。新しいクローンは旧 Cache のデータをコピーせず、Common 内の専用ディレクトリを使用します。既存のクローンの設定は保持されます。 AMD および Intel の GPU デバイスは Olares が提供します。
 
+    v1.2.50: 実行時の状態を Common に保存し、ノードをまたぐ動作に対応します。Common に既存の設定がある場合は優先して使用します。ない場合は、このノードの従来の Cache から移行するか、Common で状態を初期化します。 エンジン起動時に共有ヘルパースクリプトの読み取りに失敗した場合は、再試行します。
+
+    v1.2.48: Model Console（llm-init）を v1.7.21 に更新しました。
+
+    v1.2.47: Model Console を llm-init v1.7.19 にアップグレードしました。
+
+    Chart 1.2.46 — add Intel integrated GPU mode `intel` (Panther Lake), using `server-intel-b10884`. LLAMACPP_REQUIRED_GPU_MEMORY sets shared pod memory; include model, KV cache and runtime overhead.
+
+    Chart 1.2.44 — `amd-gpu` / `intel-gpu` の VRAM クォータを解決できるようにする。
+    これらのモードは `gpu.bytetrade.io/*-gpu-memory` Pod アノテーションを出す。
+    NVIDIA / Spark パスは変更なし。
+
+    Chart 1.2.39 — llm-init を `v1.6.1` に更新。
+
+    **イメージ**
+    - llm-init: `docker.io/beclab/llm-init:v1.6.0` → `v1.6.1`。
+    - llama.cpp: `server-cuda12-b10588` のまま変更なし。
+
+    **インストール後の `ENGINE_ARGS` 編集が効くようになった**
+
+    1.2.38 で導入した 2 点 — 共有 KV プールの過売りを防ぐゲートと、フラグから推定せずエンジンから取る容量読み取り — は、どちらも llm-init 起動中に答えを確定しており、タイミングが誤りでした。このベースでは `ENGINE_ARGS` は編集可能で最初は空なので、クローンが実際に使うフラグは多くの場合初回起動後に決まり、その後の変更はエンジンをその場で再起動します。
+
+    - プールの会計が必要かはリクエストごとに尋ねるようになりました。最初 `-np 1` で起動し後から共有プールへ変えたクローンは、デプロイ再起動までゲートが一切なく、逆に変えたクローンはエンジンがすでに監視しているプールに対してトークナイザ往復を 2 回払い続けていました。
+    - 容量読み取りは、エンジンが再起動から戻ってきたとき、または `ENGINE_ARGS` が現在の読み取り時の条件と一致しなくなったときに取り直します。Readiness だけではどちらも見えませんでした。エンジンはプロセス内で再起動され、ヘルスループは判定を跨いで保持するため、カードはもはや存在しないエンジンを記述し、Router はその数値でリクエストを認めていました。
+
+    新規インストールとチャートアップグレードは、どちらもプロセスを再起動するため影響を受けませんでした。
+
+    **このベースでの `ENGINE_ARGS` サイジング**
+    - `-c` はリクエストごとの窓ではなく、KV プール全体です。共有キャッシュでは 1 リクエストが全部を占有し得ます。
+    - `-np` を省略すると 4 スロットになり、そのプールを共有します。長い単一会話なら `-np 1`、または希望の幅に合わせて `-c` を上げてください。
+    - `--kv-unified-per-slot N` は 1 スロットが取れる上限で、エンジン自身が制限名付きの `400` で強制します。
+    - 1.2.38 のゲートは、スロットが複数でスロット上限がない共有プールに適用されます。`-np 1` またはスロット上限があればゲートは不要で付きません。
   fullDescription: |
-    **重要**  
-    このアプリはテンプレートであり、単体では使えません。使うには、次の環境変数を設定して特定のモデルを接続します。
+    **重要なお知らせ**  
+    このアプリはテンプレートであり、単体では使えません。下の環境変数を設定して特定モデルを接続してください。
 
-    **環境変数の設定**
-    - `MODEL_SOURCE`: `hf://<repo> --include <file>.gguf`。モデルのダウンロード元です。分割ファイルでは最初の部分だけを含めます。視覚言語モデルでは、カンマでプロジェクタを追加します。例: `hf://<repo> --include model.gguf,hf://<repo> --include mmproj-F16.gguf`。
-    - `MODEL_NAME`: `owner/repo:quant`。`owner/repo:quant`形式のモデル名です。例: `unsloth/Qwen3.5-2B-GGUF:UD-Q4_K_XL`。OpenAIの別名としても使われます。
+    **環境変数セットアップガイド**
+    - `MODEL_SOURCE`: `hf://<repo> --include <file>.gguf`。モデルのダウンロード元。分割ファイルは先頭パートのみ; ビジョン言語モデルはカンマでプロジェクタを追加。例: `hf://<repo> --include model.gguf,hf://<repo> --include mmproj-F16.gguf`。
+    - `MODEL_NAME`: `owner/repo:quant`。`owner/repo:quant` 形式のモデル名。例: `unsloth/Qwen3.5-2B-GGUF:UD-Q4_K_XL`。OpenAI エイリアスとしても使用。
     - `MODEL_MODE`: `chat`、`embedding`または`rerank`。embeddingを選ぶと、Chartが`--embedding`を自動で追加します。`rerank` を選ぶ場合はリランクモデルを使用し、`ENGINE_ARGS` に `--reranking` を追加してください。
-    - `MODEL_SUPPORTS`: モデルの能力オプション（Vision / Tools / Thinking / None）。モデルが対応するものを選びます。必須です。
-    - `ENGINE_ARGS`: `-c 8192 -ngl all -fa on`。llama.cppの追加オプションです。例: `-c 8192 -ngl all -fa on`。GPUをすべて使うには`-ngl all`を追加します。`LLAMA_ARG_*=val`のような値も使えます。
-    - `LOG_LEVEL`: `debug`、`info`、`warn`、または`error`。ログレベルです。`debug`、`info`、`warn`、`error`から選びます。
-    - `LLAMACPP_REQUIRED_GPU_MEMORY`: `8Gi`、`8192`、または`8192Mi`。モデルに必要なメモリです。`8Gi`、`8192`、`8192Mi`のような値を受け付けます。NVIDIAでは`nvidia.com/gpumem`をMiBで設定し、SparkではPodのメモリを設定します。
+    - `MODEL_SUPPORTS`: モデル能力（Vision / Tools / Thinking / None）。モデルが対応するものを選択。必須。
+    - `ENGINE_ARGS`: `-c 8192 -ngl all -fa on`。`-c 8192 -ngl all -fa on` などの追加 llama.cpp オプション。GPU をフルに使うには `-ngl all`。`LLAMA_ARG_*=val` 形式も可。
+    - `LOG_LEVEL`: `debug`、`info`、`warn`、または `error`。ログレベルは `debug`、`info`、`warn`、`error` から選択。
+    - `LLAMACPP_REQUIRED_GPU_MEMORY`: `8Gi`、`8192`、または `8192Mi`。必要なモデルメモリ。`8Gi`、`8192`、`8192Mi` などの値を使用可能。NVIDIA では MiB 単位の `nvidia.com/gpumem` を設定; Spark ではポッドメモリを設定; `amd-gpu` と `intel-gpu` では Pod アノテーション `gpu.bytetrade.io/required-gpu-memory` でディスクリート VRAM クォータを宣言。
 
-    **動作**
-    まず`llm-init`がモデルをダウンロードして準備します。準備ができると、`llama.cpp`がモデルの提供を始めます。この2つは別々に動きますが、ファイルと進捗情報を共有します。
+    **動作の仕組み**
+    まず `llm-init` がモデルをダウンロードして準備し、準備ができたら `llama.cpp` がサービングを開始します。両者は別々に動作しますが、ファイルと進捗情報を共有します。
 
-    **構成**
-    - **llama.cpp**: モデルを実行し、APIリクエストに応答します（ポート8081）
-    - **llm-init**: モデルをダウンロードし、進捗を表示し、ポート8090でOpenAI APIを提供して`llamacpp`へ中継します
+    **スタック**
+    - **llama.cpp**: モデルを実行し API リクエストを処理（ポート 8081）
+    - **llm-init**: モデルをダウンロードし、進捗を表示し、ポート 8090 で OpenAI API を提供して `llamacpp` へプロキシ。
 
-    **アクセラレータのモード**
+    **アクセラレータモード**
     | モード         | デバイス          | 詳細                                                               |
     |----------------|-------------------|---------------------------------------------------------------------|
-    | `nvidia`       | GPU (CUDA)        | `LLAMACPP_REQUIRED_GPU_MEMORY`を設定します。GPUをすべて使うには`-ngl all` |
-    | `nvidia-gb10`  | GPU (Spark)       | 上と同じですが、メモリはPodが管理します                            |
+    | `nvidia`       | GPU (CUDA)        | `LLAMACPP_REQUIRED_GPU_MEMORY` を設定; フル GPU には `-ngl all`     |
+    | `nvidia-gb10`  | GPU (Spark)       | 上記と同様だがメモリはポッドが管理                                    |
 
-    **モデルの保存先**
-    モデルファイルはすべて、`appCommon/huggingface`の共有フォルダに保存され、`/cache/hf/hub`としてマウントされます。同種のアプリはこの場所をモデルに使います。
+    **モデルストレージ**
+    すべてのモデルファイルは共有フォルダ `appCommon/huggingface` に保存され、`/cache/hf/hub` にマウントされます。類似アプリもモデルにこの場所を使います。
 
-    **リソースの目安**
-    - CPU、RAM、GPUはChartに基づいて自動設定されます。ディスク設定は固定です。
-    - GPUを使うには、`ENGINE_ARGS`に`-ngl all`を設定します。GPUへすべてオフロードするには`-ngl all`を使います。
+    **リソースのヒント**
+    - CPU、RAM、GPU はチャートに基づき自動設定; ディスク設定は固定。
+    - GPU を使うには `ENGINE_ARGS` に `-ngl all` を設定。フル GPU オフロードには `-ngl all`。
