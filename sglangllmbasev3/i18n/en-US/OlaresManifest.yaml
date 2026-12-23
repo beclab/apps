@@ -1,15 +1,56 @@
 metadata:
-  description: "Generic SGLang engine base. Pick any HuggingFace Safetensors model at install via env."
+  description: "Generic SGLang engine base. Pick any HuggingFace Safetensors model at install via env. llm-init and the inference engine share runtime state through Common and can run on different nodes."
   title: SGLang Engine Base
 
 spec:
   upgradeDescription: |
-    Upgrades SGLang from v0.5.23 to v1.0.0 using the NVIDIA CUDA 13 image `lmsysorg/sglang:v1.0.0`. This release adds support for Kimi-K3.1-Pro and Nemotron-3-Embed and fixes dropped or merged tool calls during streaming in several parsers.
+    **1.2.43**
+
+    New NVIDIA clones use SGLang 1.0.0 and Model Console v1.7.29.
 
     Before upgrading, review any custom `ENGINE_ARGS`. Removed 0.5 options can prevent startup. Replace `--disable-cuda-graph` with `--disable-decode-cuda-graph --disable-prefill-cuda-graph`. For `--tool-call-parser`, change `qwen25` to `qwen` or `glm45` to `glm`. Admin operations such as loading LoRA adapters now require a separate admin API key. [SGLang v1.0.0 upgrade guide](https://github.com/sgl-project/sglang/releases/tag/v1.0.0#upgrading-from-05)
 
-    Upgrades Model Console (llm-init) from v1.5.0 to v1.7.29. On upgrade, existing console settings and runtime state are copied to `appCommon/llm-init-run/<release>`. Downloaded model files stay in `appCommon/huggingface`.
+    Olares prepares storage permissions. New clones use their own Common runtime directory without copying legacy Cache data. Existing clones keep their settings. The engine stores its CUDA compilation cache in a directory writable by the app user.
 
+    v1.2.42: Upgrade SGLang from v0.5.18-cu130 to v0.5.23 (CUDA 13).
+
+    Highlights across v0.5.19–v0.5.23:
+    - v0.5.19: Adds DFlash2 and multi-adapter LoRA with speculative decoding; improves prefill CUDA graphs and introduces DeepEP v2.
+    - v0.5.20: Reduces CUDA graph memory overhead; improves DeepSeek-V4 attention and MoE execution; fixes Qwen3.8 stream growth and speculative-decoding state handling.
+    - v0.5.21: Combines pipeline parallelism with EAGLE/MTP; adds NVFP4 KV-cache support on SM100 and switches the unified radix cache to a Rust core with automatic Python fallback.
+    - v0.5.22: Improves DFlash decoding and Qwen3.8 prefill graphs; fixes speculative-verification errors and hybrid-parallel startup.
+    - v0.5.23: Adds Muse Spark Open, Beam-1.0, MiniMax-M3.1-Flash and MiniCPM-V 4.7; improves DeepSeek-V4.1 prefill and MoE first-token latency; adds opt-in Paged Experts and LoRA for FP8/NVFP4 MoE.
+
+    Upgrade notes:
+    - NVIDIA images use CUDA 13; Python 3.11+ is required. This chart uses the `v0.5.23-cu130` image tag.
+    - Response storage is now opt-in (`--enable-response-store`); request-supplied chat templates require `--trust-request-chat-template`. Replace deprecated `--enable-dp-attention` with `--attn-dp-size N`.
+    - DeepSeek-V4/V4.1 uses the official encoder: concatenate streamed tool-call argument fragments. V4 rejects numeric `reasoning_effort`. V4.1 bounded SWA replay is enabled by default; use `--no-enable-decoder-swa-bounded-replay` when full-prefill numerical behavior is required.
+
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.19
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.20
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.21
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.22
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.23
+
+    v1.2.41: Store runtime state in Common for cross-node operation. Prefer existing Common configuration; otherwise migrate local legacy Cache or initialize in Common. Retry shared helper reads during engine startup.
+
+    v1.2.39: Model Console (llm-init) updated to v1.7.21.
+
+    v1.2.38: Model Console upgrades to llm-init v1.7.19.
+
+    Upgrade SGLang from v0.5.17-cu130 to v0.5.18-cu130. Chart 1.2.32.
+
+    **What's Changed** (v0.5.17 → v0.5.18)
+    - New models: Muse Glimmer, Intern-S2-Mobius, SANA-Video, LingBot-Video-MoE, LTX-2.5, Cosmos3 Edge & Distilled, LongCat-Image, plus cookbook recipes for Qwen3.8, Ling-3.0, Nemotron 3.5 Lightning, Dots3-Note and DeepSeek-V4-Pro-0813
+    - Faster startup: checkpoint staging now overlaps CUDA graph capture (`--startup-weight-load-mode overlap`) — up to 2.38x faster than the plain default on Qwen3-32B / H100
+    - Parallelism: TP LMHead all-to-all for pure-DP dp-attention, FlashInfer MNNVL pure allreduce (auto for DeepSeek-V3/V3.2/V4), CP V2 for DSV4 and many DCP optimizations
+    - Speculative decoding: logprobs with DSpark and DFlash, MegaMoE for DSpark under DP attention, lower host-side ngram overhead
+    - Runtime & cache: all compiled-kernel caches consolidated under `SGLANG_CACHE_DIR`, HiCache packed/sidecar draft caches, GC frozen after warmup
+    - Dependencies: torch 2.13.0 with triton 3.7.1, FlashInfer 0.6.17, CuTeDSL 4.6.2, sgl-kernel 0.4.6.post1, DeepEP from release wheels
+    - Breaking: torchao integration (`--torchao-config`) removed; kernels recompile once on the first launch after upgrading; remote media downloads capped at 64 MiB; MoE deferred finalize and the DSV4 fused MHC post+pre path are on by default
+
+    For detailed release notes, visit:
+    https://github.com/sgl-project/sglang/releases
   fullDescription: |
     **IMPORTANT NOTE**  
     This app is a template and cannot be used on its own. To use it, set the environment variables below to connect a specific model.
@@ -24,7 +65,7 @@ spec:
     - `SGLANG_REQUIRED_GPU_MEMORY`: `8Gi`, `8192`, or `8192Mi`. Model memory needed. On NVIDIA, this sets `nvidia.com/gpumem` in MiB; on Spark, sets pod memory.
 
     **How It Works**
-    First, `llm-init` downloads your model and gets it ready, then SGLang starts serving the model when it's ready. These two parts run in separate Deployments but share the HF cache and run-state via App Common storage.
+    First, `llm-init` downloads your model and gets it ready, then SGLang starts serving the model when it's ready. These two parts run in separate Deployments, sharing the HF cache and per-clone runtime state via App Common.
 
     **Stack**
     - **SGLang** (port 30000): runs the model and serves API requests
