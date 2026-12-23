@@ -1,17 +1,58 @@
 metadata:
-  description: "インストール時に環境変数を設定し、SGLang で使用する Hugging Face の Safetensors 形式のモデルを選択します。"
-  title: SGLang エンジンベース
+  description: "汎用 SGLang エンジンベース。インストール時に env で任意の HuggingFace Safetensors モデルを選択. llm-init と推論エンジンは Common を介して実行状態を共有し、異なるノードで動作できます。"
+  title: SGLang Engine Base
 
 spec:
   upgradeDescription: |
-    NVIDIA CUDA 13 イメージ `lmsysorg/sglang:v1.0.0` を使用し、SGLang を v0.5.23 から v1.0.0 に更新します。Kimi-K3.1-Pro と Nemotron-3-Embed に対応し、一部のパーサーでストリーミング中にツール呼び出しが欠落したり結合されたりする問題を修正しました。
+    **1.2.43**
+
+    新しい NVIDIA クローンは SGLang 1.0.0 とモデルコンソール v1.7.29 を使用します。
 
     更新前にカスタム `ENGINE_ARGS` を確認してください。0.5 系で廃止されたオプションがあると起動に失敗する場合があります。`--disable-cuda-graph` は `--disable-decode-cuda-graph --disable-prefill-cuda-graph` に、`--tool-call-parser` の `qwen25` は `qwen` に、`glm45` は `glm` に変更してください。LoRA アダプターの読み込みなどの管理操作には専用の管理 API キーが必要です。 [リリースノート](https://github.com/sgl-project/sglang/releases/tag/v1.0.0#upgrading-from-05)
 
-    モデルコンソール（llm-init）を v1.5.0 から v1.7.29 に更新します。アップグレード時に既存のコンソール設定と実行状態を `appCommon/llm-init-run/<release>` にコピーします。ダウンロード済みのモデルは引き続き `appCommon/huggingface` に保存されます。
+    ストレージの権限は Olares が設定します。新しいクローンは旧 Cache のデータをコピーせず、Common 内の専用ディレクトリを使用します。既存のクローンの設定は保持されます。 CUDA コンパイルキャッシュはアプリの実行ユーザーが書き込めるディレクトリに保存されます。
 
+    v1.2.42: SGLang を v0.5.18-cu130 から v0.5.23（CUDA 13）へ更新。
+
+    v0.5.19～v0.5.23 の主な更新：
+    - v0.5.19: DFlash2 と複数アダプターの LoRA を用いた投機的デコードに対応。プリフィル CUDA Graph を改善し、DeepEP v2 を導入。
+    - v0.5.20: CUDA Graph のメモリ使用量を削減し、DeepSeek-V4 の Attention と MoE を最適化。Qwen3.8 のストリーム増加と投機的デコードの状態処理を修正。
+    - v0.5.21: パイプライン並列と EAGLE/MTP の併用、SM100 の NVFP4 KV キャッシュに対応。統一 radix キャッシュは Rust コアを標準とし、未対応構成では Python に自動切り替え。
+    - v0.5.22: DFlash と Qwen3.8 のプリフィルグラフを改善。投機的検証の誤りとハイブリッド並列の起動問題を修正。
+    - v0.5.23: Muse Spark Open、Beam-1.0、MiniMax-M3.1-Flash、MiniCPM-V 4.7 を追加。DeepSeek-V4.1 のプリフィルと MoE の最初のトークンまでの遅延を改善。Paged Experts と FP8/NVFP4 MoE 向け LoRA をオプションで提供。
+
+    アップグレード時の注意：
+    - NVIDIA イメージは CUDA 13 を使用し、Python 3.11 以上が必要です。本チャートは`v0.5.23-cu130` タグを使用します。
+    - 応答の保存には `--enable-response-store`、リクエスト内のチャットテンプレートには `--trust-request-chat-template` が必要です。非推奨の `--enable-dp-attention` は `--attn-dp-size N` に置き換えてください。
+    - DeepSeek-V4/V4.1 は公式エンコーダーを使用するため、ストリーミングされるツール引数の断片を連結してください。V4 は数値の `reasoning_effort` を拒否します。V4.1 は有界 SWA リプレイを標準で有効化するため、完全なプリフィルの数値動作が必要な場合は `--no-enable-decoder-swa-bounded-replay` を指定してください。
+
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.19
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.20
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.21
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.22
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.23
+
+    v1.2.41: 実行時の状態を Common に保存し、ノードをまたぐ動作に対応します。Common に既存の設定がある場合は優先して使用します。ない場合は、このノードの従来の Cache から移行するか、Common で状態を初期化します。 エンジン起動時に共有ヘルパースクリプトの読み取りに失敗した場合は、再試行します。
+
+    v1.2.39: Model Console（llm-init）を v1.7.21 に更新しました。
+
+    v1.2.38: Model Console を llm-init v1.7.19 にアップグレードしました。
+
+    SGLang を v0.5.17-cu130 から v0.5.18-cu130 へアップグレード。Chart 1.2.32。
+
+    **変更内容**（v0.5.17 → v0.5.18）
+    - 新モデル: Muse Glimmer、Intern-S2-Mobius、SANA-Video、LingBot-Video-MoE、LTX-2.5、Cosmos3 Edge & Distilled、LongCat-Image、加えて Qwen3.8、Ling-3.0、Nemotron 3.5 Lightning、Dots3-Note、DeepSeek-V4-Pro-0813 の cookbook レシピ
+    - 起動高速化: チェックポイントステージングが CUDA グラフキャプチャと重なるように（`--startup-weight-load-mode overlap`）— Qwen3-32B / H100 で通常のデフォルトより最大 2.38x高速
+    - 並列化: pure-DP dp-attention 向け TP LMHead all-to-all、FlashInfer MNNVL pure allreduce（DeepSeek-V3/V3.2/V4 で自動）、DSV4 向け CP V2 と多数の DCP 最適化
+    - 投機的デコード: DSpark と DFlash の logprobs、DP attention 下の DSpark 向け MegaMoE、ホスト側 ngram オーバーヘッド低減
+    - ランタイム＆キャッシュ: コンパイル済みカーネルキャッシュをすべて `SGLANG_CACHE_DIR` 下に統合、HiCache packed/sidecar ドラフトキャッシュ、ウォームアップ後に GC 凍結
+    - 依存関係: torch 2.13.0 + triton 3.7.1、FlashInfer 0.6.17、CuTeDSL 4.6.2、sgl-kernel 0.4.6.post1、DeepEP はリリースホイールから
+    - 破壊的変更: torchao 統合（`--torchao-config`）を削除; アップグレード後初回起動でカーネルが一度再コンパイル; リモートメディアダウンロード上限 64 MiB; MoE deferred finalize と DSV4 fused MHC post+pre パスはデフォルトオン
+
+    詳細なリリースノート:
+    https://github.com/sgl-project/sglang/releases
   fullDescription: |
-    **重要なお知らせ**
+    **重要なお知らせ**  
     このアプリはテンプレートであり、単体では使えません。下の環境変数を設定して特定モデルを接続してください。
 
     **環境変数セットアップガイド**

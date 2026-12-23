@@ -73,6 +73,11 @@ spec:
       containers:
         - name: sglang
           image: docker.io/lmsysorg/sglang:v1.0.0
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/llm-init/wrappers/sglang.sh"]
           env:
@@ -88,7 +93,18 @@ spec:
               value: "3600"
             - name: ENGINE_ARGS
               value: "{{ $engineArgs }}"
-            - name: SGLANG_JIT_CACHE_ROOT
+            # SGLANG_CACHE_DIR (not _JIT_CACHE_ROOT, which SGLang does not read)
+            # is the root every JIT cache derives from: third_party_cache_defaults()
+            # sets TRITON_CACHE_DIR=$SGLANG_CACHE_DIR/triton, and SGLANG_DG_CACHE_DIR
+            # / SGLANG_JIT_CACHE_DIR default under it too. Left at its default
+            # (~/.cache/sglang) the Triton kernel builds land on the container's
+            # overlay layer and are lost on every restart, so the first CUDA-graph
+            # capture bucket recompiles them from scratch (~100s on Qwen3.5 GDN).
+            - name: HOME
+              value: /tmp
+            - name: CUDA_CACHE_PATH
+              value: /cache/cuda
+            - name: SGLANG_CACHE_DIR
               value: /cache/sglang
             # Without these, huggingface_hub defaults to ~/.cache/huggingface
             # (root's home) instead of the shared hf-cache mount below, so
@@ -100,6 +116,11 @@ spec:
               value: /cache/hf/hub
             - name: TRANSFORMERS_CACHE
               value: /cache/hf/hub
+            # Weights are guaranteed local (wait_for_sentinel), so skip the Hub:
+            # the read-only /cache/hf/hub mount cannot hold huggingface_hub's
+            # .no_exist negative cache, so every lookup repeats on each start.
+            - name: HF_HUB_OFFLINE
+              value: "1"
             - name: PYTHONUNBUFFERED
               value: "1"
             - name: PGID
@@ -119,7 +140,7 @@ spec:
               mountPath: /cache/sglang
               subPath: sglang-cache
             - name: hf-cache
-              mountPath: /root/.nv/ComputeCache
+              mountPath: /cache/cuda
               subPath: .nv/ComputeCache
             - name: run-state
               mountPath: /run/llm-init

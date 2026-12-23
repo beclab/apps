@@ -1,17 +1,58 @@
 metadata:
-  description: "À l’installation, choisissez un modèle Hugging Face au format Safetensors pour SGLang à l’aide des variables d’environnement."
-  title: Base du moteur SGLang
+  description: "Base générique du moteur SGLang. Choisissez n'importe quel modèle HuggingFace Safetensors à l'installation via env. llm-init et le moteur d’inférence partagent l’état d’exécution via Common et peuvent fonctionner sur des nœuds différents."
+  title: SGLang Engine Base
 
 spec:
   upgradeDescription: |
-    SGLang passe de v0.5.23 à v1.0.0 avec l’image NVIDIA CUDA 13 `lmsysorg/sglang:v1.0.0`. Cette version prend en charge Kimi-K3.1-Pro et Nemotron-3-Embed et corrige la perte ou la fusion d’appels d’outils dans plusieurs analyseurs en mode streaming.
+    **1.2.43**
+
+    Les nouveaux clones NVIDIA utilisent SGLang 1.0.0 et Model Console v1.7.29.
 
     Vérifiez vos `ENGINE_ARGS` avant la mise à niveau. Les options supprimées de la série 0.5 peuvent empêcher le démarrage. Remplacez `--disable-cuda-graph` par `--disable-decode-cuda-graph --disable-prefill-cuda-graph`. Pour `--tool-call-parser`, remplacez `qwen25` par `qwen` ou `glm45` par `glm`. Les opérations d’administration, comme le chargement d’adaptateurs LoRA, nécessitent une clé API d’administration distincte. [Notes de version](https://github.com/sgl-project/sglang/releases/tag/v1.0.0#upgrading-from-05)
 
-    La console de modèles (llm-init) passe de v1.5.0 à v1.7.29. La mise à niveau copie les paramètres et l’état d’exécution de la console dans `appCommon/llm-init-run/<release>`. Les modèles téléchargés restent dans `appCommon/huggingface`.
+    Olares configure les permissions de stockage. Chaque nouveau clone utilise son propre répertoire dans Common sans copier les anciennes données du cache. Les clones existants conservent leurs réglages. Le moteur stocke le cache de compilation CUDA dans un répertoire accessible en écriture à l’utilisateur de l’application.
 
+    v1.2.42 : Mise à jour de SGLang de v0.5.18-cu130 vers v0.5.23 (CUDA 13).
+
+    Résumé de v0.5.19 à v0.5.23 :
+    - v0.5.19 : DFlash2 et LoRA multi-adaptateur avec décodage spéculatif ; amélioration des graphes CUDA de préremplissage et ajout de DeepEP v2.
+    - v0.5.20 : Réduction de la mémoire des graphes CUDA ; optimisation de l'attention et du MoE de DeepSeek-V4 ; correction de la multiplication des streams Qwen3.8 et de la gestion des états spéculatifs.
+    - v0.5.21 : Parallélisme de pipeline avec EAGLE/MTP, cache KV NVFP4 sur SM100 et cœur Rust pour le cache radix unifié avec repli automatique sur Python.
+    - v0.5.22 : Amélioration de DFlash et des graphes de préremplissage Qwen3.8 ; correction de la vérification spéculative et du démarrage en parallélisme hybride.
+    - v0.5.23 : Muse Spark Open, Beam-1.0, MiniMax-M3.1-Flash et MiniCPM-V 4.7 ; optimisation du préremplissage DeepSeek-V4.1 et de la latence du premier token MoE ; Paged Experts et LoRA pour MoE FP8/NVFP4 en option.
+
+    Notes de mise à jour :
+    - Les images NVIDIA utilisent CUDA 13 ; Python 3.11+ est requis. Ce chart utilise le tag `v0.5.23-cu130`.
+    - Le stockage des réponses nécessite `--enable-response-store` ; les modèles de chat fournis par requête nécessitent `--trust-request-chat-template`. Remplacer `--enable-dp-attention` par `--attn-dp-size N`.
+    - DeepSeek-V4/V4.1 utilise l'encodeur officiel : concaténer les fragments d'arguments des appels d'outils en streaming. V4 refuse un `reasoning_effort` numérique. V4.1 active la relecture SWA bornée par défaut ; utiliser `--no-enable-decoder-swa-bounded-replay` pour conserver le comportement numérique du préremplissage complet.
+
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.19
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.20
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.21
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.22
+    https://github.com/sgl-project/sglang/releases/tag/v0.5.23
+
+    v1.2.41: L’état d’exécution est stocké dans Common pour permettre le fonctionnement sur plusieurs nœuds. La configuration existante dans Common est prioritaire. Sinon, le Cache local précédent est migré ou l’état est initialisé dans Common. Au démarrage du moteur, la lecture des scripts utilitaires partagés est réessayée en cas d’échec.
+
+    v1.2.39: Model Console (llm-init) a été mis à jour vers la version v1.7.21.
+
+    v1.2.38 : Model Console passe à llm-init v1.7.19.
+
+    Mettre à niveau SGLang de v0.5.17-cu130 vers v0.5.18-cu130. Chart 1.2.32.
+
+    **Changements** (v0.5.17 → v0.5.18)
+    - Nouveaux modèles : Muse Glimmer, Intern-S2-Mobius, SANA-Video, LingBot-Video-MoE, LTX-2.5, Cosmos3 Edge & Distilled, LongCat-Image, plus recettes cookbook pour Qwen3.8, Ling-3.0, Nemotron 3.5 Lightning, Dots3-Note et DeepSeek-V4-Pro-0813
+    - Démarrage plus rapide : le staging du checkpoint chevauche désormais la capture du graphe CUDA (`--startup-weight-load-mode overlap`) — jusqu'à 2,38× plus rapide que le défaut simple sur Qwen3-32B / H100
+    - Parallélisme : TP LMHead all-to-all pour pure-DP dp-attention, FlashInfer MNNVL pure allreduce (auto pour DeepSeek-V3/V3.2/V4), CP V2 pour DSV4 et de nombreuses optimisations DCP
+    - Décodage spéculatif : logprobs avec DSpark et DFlash, MegaMoE pour DSpark sous attention DP, overhead ngram côté hôte réduit
+    - Runtime et cache : tous les caches de kernels compilés consolidés sous `SGLANG_CACHE_DIR`, caches draft HiCache packed/sidecar, GC figé après warmup
+    - Dépendances : torch 2.13.0 avec triton 3.7.1, FlashInfer 0.6.17, CuTeDSL 4.6.2, sgl-kernel 0.4.6.post1, DeepEP depuis les wheels de release
+    - Breaking : intégration torchao (`--torchao-config`) retirée ; les kernels se recompilent une fois au premier lancement après upgrade ; téléchargements média distants plafonnés à 64 MiB ; MoE deferred finalize et le chemin DSV4 fused MHC post+pre sont activés par défaut
+
+    Notes de version détaillées :
+    https://github.com/sgl-project/sglang/releases
   fullDescription: |
-    **NOTE IMPORTANTE**
+    **NOTE IMPORTANTE**  
     Cette app est un modèle et ne peut pas être utilisée seule. Pour l'utiliser, définissez les variables d'environnement ci-dessous pour connecter un modèle spécifique.
 
     **Guide de configuration des variables d'environnement**
