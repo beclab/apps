@@ -185,6 +185,21 @@ data:
         # what was resident in VRAM.
         preload_model &
         log "starting ollama serve on $OLLAMA_HOST"
+        # Older clones can resume with this template but without userspace
+        # preparation. Only a readable, empty identity slot may fall back.
+        if [ ! -w "$HOME/.ollama" ]; then
+            identity="$HOME/.ollama"
+            if [ ! -s /run/llm-init/model-spec.json ] || [ ! -r "$identity" ] ||
+               [ ! -x "$identity" ] || [ "$(stat -c %u "$identity")" != 0 ] ||
+               [ -e "$identity/id_ed25519" ] || [ -L "$identity/id_ed25519" ] ||
+               [ -e "$identity/id_ed25519.pub" ] || [ -L "$identity/id_ed25519.pub" ]; then
+                log "Cannot access Ollama identity directory. Check appData permissions."
+                exit 1
+            fi
+            legacy_home=$(mktemp -d /tmp/ollama-home.XXXXXXXX) || exit 1
+            log "Legacy clone without writable appData: temporary identity. Use a new clone for private models."
+            exec env HOME="$legacy_home" OLLAMA_MODELS=/home/ubuntu/.ollama/models ollama serve "$@"
+        fi
         exec ollama serve "$@"
     }
 
