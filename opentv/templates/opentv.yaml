@@ -1,0 +1,181 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opentv
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: opentv
+spec:
+  replicas: {{ .Values.workloads.opentv.replicaCount }}
+  selector:
+    matchLabels:
+      io.kompose.service: opentv
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        io.kompose.service: opentv
+      annotations:
+        checksum/nginx: {{ include (print $.Template.BasePath "/nginx-configmap.yaml") . | sha256sum | trunc 16 }}
+        checksum/mcp-token: {{ include "opentv.mcpToken" . | sha256sum | trunc 16 }}
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+      - name: opentv
+        image: docker.io/beclab/harveyff-opentv:0.1.12-1
+        imagePullPolicy: IfNotPresent
+        env:
+        - name: HOME
+          value: /data
+        - name: OPENTV_PORT
+          value: "41730"
+        - name: OPENTV_TELEMETRY
+          value: "0"
+        - name: OPENTV_CONFIG_PATH
+          value: /data/.opentv/config.json
+        - name: OPENTV_PROJECTS_DIR
+          value: /data/OpenTVProjects
+        - name: OPENAI_COMPATIBLE_BASE_URL
+          value: {{ printf "https://router.%s/v1" .Values.user.zone | quote }}
+        - name: OPENAI_COMPATIBLE_API_KEY
+          value: olares
+        - name: OPENTV_VIDEO_TIMEOUT_MS
+          value: "1800000"
+        - name: OPENAI_COMPATIBLE_DEFAULT_TEXT_MODEL
+          value: auto
+        - name: OPENAI_COMPATIBLE_DEFAULT_IMAGE_MODEL
+          value: auto
+        - name: OPENAI_COMPATIBLE_DEFAULT_VIDEO_MODEL
+          value: auto
+        - name: OPENAI_COMPATIBLE_DEFAULT_AUDIO_MODEL
+          value: auto
+        - name: OPENTV_HIDE_UPSELL
+          value: "1"
+        - name: OPENTV_PRISM_ENV
+          value: "off"
+        ports:
+        - name: app
+          containerPort: 41730
+          protocol: TCP
+        resources:
+          requests:
+            cpu: 200m
+            memory: 512Mi
+          limits:
+            cpu: "4"
+            memory: 4Gi
+        securityContext:
+          runAsNonRoot: true
+          seccompProfile:
+            type: RuntimeDefault
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: app-data
+          mountPath: /data
+        - name: projects
+          mountPath: /data/OpenTVProjects
+        - name: tmp
+          mountPath: /tmp
+        startupProbe:
+          tcpSocket:
+            port: 41730
+          periodSeconds: 5
+          timeoutSeconds: 5
+          failureThreshold: 60
+        livenessProbe:
+          tcpSocket:
+            port: 41730
+          periodSeconds: 30
+          timeoutSeconds: 10
+          failureThreshold: 3
+      - name: proxy
+        image: docker.io/beclab/aboveos-nginx:1.27.0
+        imagePullPolicy: IfNotPresent
+        command:
+        - nginx
+        - -c
+        - /etc/opentv-nginx/nginx.conf
+        - -g
+        - daemon off;
+        ports:
+        - name: http
+          containerPort: 8080
+          protocol: TCP
+        - name: mcp
+          containerPort: 8081
+          protocol: TCP
+        resources:
+          requests:
+            cpu: 20m
+            memory: 32Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        securityContext:
+          runAsNonRoot: true
+          seccompProfile:
+            type: RuntimeDefault
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: nginx-conf
+          mountPath: /etc/opentv-nginx
+          readOnly: true
+        - name: mcp-auth
+          mountPath: /etc/opentv-mcp
+          readOnly: true
+        - name: tmp
+          mountPath: /tmp
+        readinessProbe:
+          httpGet:
+            path: /api/health
+            port: 8080
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 6
+      volumes:
+      - name: app-data
+        hostPath:
+          type: DirectoryOrCreate
+          path: {{ .Values.userspace.appData }}
+      - name: projects
+        hostPath:
+          type: DirectoryOrCreate
+          path: {{ printf "%s/OpenTV" .Values.userspace.userData | quote }}
+      - name: tmp
+        emptyDir: {}
+      - name: nginx-conf
+        configMap:
+          name: opentv-nginx
+      - name: mcp-auth
+        secret:
+          secretName: opentv-mcp
+          items:
+          - key: mcp-auth.conf
+            path: mcp-auth.conf
+      restartPolicy: Always
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opentv
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: opentv
+spec:
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+  - name: mcp
+    port: 8081
+    targetPort: 8081
+  selector:
+    io.kompose.service: opentv
