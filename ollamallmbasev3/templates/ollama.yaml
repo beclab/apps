@@ -62,18 +62,15 @@ spec:
     spec:
       restartPolicy: Always
       volumes:
-        # App Common shared model store: all ollama-based apps mount the SAME
-        # appCommon/ollama dir so the blob store dedups by digest and there is
-        # a single unified view of pulled models. No per-release subPath — the
-        # ollama daemon namespaces models internally, so concurrent apps share
-        # safely. appCommon is SSD on single-node, JuiceFS on multi-node, and
-        # is shared across users/apps (requires permission.appCommon: true).
+        # Keep each clone's identity outside the shared store and legacy key directory.
+        - name: identity
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/ollama"
+            type: DirectoryOrCreate
         - name: ollama-data
           hostPath:
-            path: "{{ .Values.userspace.appCommon }}/ollama"
+            path: "{{ .Values.userspace.appCommon }}/ollama/models"
             type: DirectoryOrCreate
-        # CUDA JIT compile cache lives alongside the models under appCommon/ollama
-        # (appCache is not available for this hostPath mount).
         - name: cuda-compute-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/ollama/.nv"
@@ -88,6 +85,13 @@ spec:
             defaultMode: 0555
       containers:
         - name: ollama
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: docker.io/ollama/ollama:0.40.25
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/llm-init/wrappers/ollama.sh"]
@@ -112,10 +116,12 @@ spec:
               value: "1"
             - name: OLLAMA_ORIGINS
               value: "*"
-            - name: PGID
-              value: "1000"
-            - name: PUID
-              value: "1000"
+            - name: HOME
+              value: /home/ubuntu
+            - name: OLLAMA_MODELS
+              value: /home/ubuntu/.ollama/models
+            - name: CUDA_CACHE_PATH
+              value: /cache/ollama/ComputeCache
             - name: TZ
               value: Etc/UTC
             - name: GGML_CUDA_DISABLE_GRAPHS
@@ -141,10 +147,34 @@ spec:
             - name: run-state
               mountPath: /run/llm-init
               readOnly: true
+            - name: identity
+              mountPath: /home/ubuntu/.ollama
             - name: ollama-data
-              mountPath: /root/.ollama
+              mountPath: /home/ubuntu/.ollama/models
+            - name: ollama-data
+              mountPath: /home/ubuntu/.ollama/models/blobs
+              subPath: blobs
+            # Prepare ownership without mounting over directories that Ollama prunes when editing tags.
+            - name: ollama-data
+              mountPath: /run/olares-prepared/manifests
+              subPath: manifests
+            - name: ollama-data
+              mountPath: /run/olares-prepared/registry
+              subPath: manifests/registry.ollama.ai
+            - name: ollama-data
+              mountPath: /run/olares-prepared/library
+              subPath: manifests/registry.ollama.ai/library
+            - name: ollama-data
+              mountPath: /run/olares-prepared/manifests-v2
+              subPath: manifests-v2
+            - name: ollama-data
+              mountPath: /run/olares-prepared/registry-v2
+              subPath: manifests-v2/ollama.com
+            - name: ollama-data
+              mountPath: /run/olares-prepared/library-v2
+              subPath: manifests-v2/ollama.com/library
             - name: cuda-compute-cache
-              mountPath: /root/.nv/ComputeCache
+              mountPath: /cache/ollama/ComputeCache
               subPath: ComputeCache
             - name: wrappers
               mountPath: /llm-init/wrappers
