@@ -1,13 +1,74 @@
 metadata:
-  title: Base del motor vLLM
-  description: "Seleccione un modelo de Hugging Face en formato Safetensors para vLLM mediante las variables de entorno durante la instalación."
+  title: vLLM Engine Base
+  description: "Base genérica del motor vLLM. Elija cualquier modelo HuggingFace Safetensors en la instalación mediante env. llm-init y el motor de inferencia comparten el estado de ejecución mediante Common y pueden ejecutarse en nodos distintos."
 spec:
   upgradeDescription: |
-    vLLM pasa de v0.34.0 a v0.35.0. Las imágenes NVIDIA usan CUDA 13.2.1 y Python 3.14. Esta versión admite Inkling 2 Mini y MiniCPM5-15B-A2.5B y amplía la compatibilidad de DeepSeek-V4.1 a las GPU A100 y H100.
+    **1.2.49**
+
+    Los nuevos clones NVIDIA usan vLLM 0.35.0 y Model Console v1.7.29.
 
     Antes de actualizar, recompile las extensiones binarias personalizadas de Python 3.12 para Python 3.14. Elimine `--mamba-cache-mode`, `--disable-cascade-attn` y `--log-config-file` de sus `ENGINE_ARGS` si están presentes. Se retira la compatibilidad con los modelos Mamba1 y DBRX. [Notas de la versión](https://github.com/vllm-project/vllm/releases/tag/v0.35.0)
 
-    Actualiza la consola de modelos (llm-init) de v1.3.1 a v1.7.29. Durante la actualización se copian los ajustes y el estado de ejecución de la consola a `appCommon/llm-init-run/<release>`. Los modelos descargados se conservan en `appCommon/huggingface`.
+    Esta versión requiere Olares 1.12.7 o posterior.
+
+    Al seleccionar el modo de GPU dedicada de AMD o Intel, Olares proporciona los dispositivos de la GPU.
+
+    Los nuevos clones guardan su configuración de ejecución en Common. Se ha eliminado el paso que copiaba la configuración anterior desde Cache. Al actualizar la plantilla, los clones existentes conservan su versión y se pueden seguir gestionando con su identificador original.
+
+    Olares prepara los directorios de los modelos. Se ha eliminado el contenedor de inicialización que configuraba los permisos como root. El motor se ejecuta con UID 1000 y puede escribir en las cachés de compilación y de CUDA existentes.
+
+    v1.2.48: NVIDIA vLLM actualizado de v0.29.0 a v0.33.0. NVIDIA amd64 usa `vllm/vllm-openai:v0.33.0`; arm64 y Spark/GB10 usan `vllm/vllm-openai:v0.33.0-aarch64`. ROCm permanece en v0.28.0 e Intel XPU en 0.21.0-ubuntu24.04-20260805.
+
+    Cambios de v0.29.0 a v0.33.0:
+    - v0.30.0: DeepSeek-V4.1-Flash y GLM-5.3-Flash; caché opcional de pesos GPU Fast Start y descarga KV al host con HiSparse; mejoras en grafos CUDA y decodificación especulativa con paralelismo de pipeline.
+    - v0.31.0: `vllm preload` e instantáneas experimentales del motor; mejoras en caché KV NVFP4 de DeepSeek-V4.1, DFlash asíncrono, verificación adaptativa y estimación de memoria MoE.
+    - v0.32.0: Parsers genéricos de herramientas/razonamiento HuggingFace, mayor soporte KV NVFP4, EmbeddingGemma 2 y MiniCPM-V 4.7; mejoras en descarga de kernels, tokenizers locales y balanceo de workers API.
+    - v0.33.0: Beam-1.0, Muse Spark Open y Step-5 Preview; PyTorch 2.14 y Triton 3.8; mejoras de decodificación NVIDIA y especulativa; `/v1/decisions` y embeddings de tokens con late chunking opcional.
+
+    Compatibilidad de la actualización NVIDIA:
+    - Las imágenes usan únicamente CUDA 13.0; se elimina Python 3.10. CORS es más restrictivo; revisar los orígenes permitidos para acceso directo desde el navegador.
+    - Se eliminan el orden de activación GPTQ (`g_idx`), `mamba_cache_mode=all`, cascade attention, Medusa y el especulador MLP. Revisar `ENGINE_ARGS`; `--mamba-cache-mode` está obsoleto.
+    - Cambian los nombres de eventos de razonamiento de Responses API; las solicitudes de generación reciben HTTP 503 mientras está pausada. El chart no activa automáticamente las funciones opcionales.
+
+    https://github.com/vllm-project/vllm/releases/tag/v0.30.0
+    https://github.com/vllm-project/vllm/releases/tag/v0.31.0
+    https://github.com/vllm-project/vllm/releases/tag/v0.32.0
+    https://github.com/vllm-project/vllm/releases
+
+    v1.2.47: El estado de ejecución se almacena en Common para permitir el funcionamiento entre nodos. Se da prioridad a la configuración existente en Common. Si no existe, se migra el Cache local anterior o se inicializa el estado en Common. Al iniciar el motor, se reintenta la lectura de los scripts auxiliares compartidos si falla.
+
+    v1.2.45: Model Console (llm-init) se ha actualizado a v1.7.21.
+
+    v1.2.44: la imagen del motor NVIDIA se actualiza a vLLM v0.29.0 (`v0.27.1` -> `v0.29.0`, incluida la etiqueta `-aarch64` que usan Spark / GB10). ROCm permanece en `v0.28.0` e Intel XPU en `0.21.0-ubuntu24.04-20260805`.
+
+    **vLLM v0.29.0 (09-09-2026)**
+    - Model Runner V2 pasa a ser el predeterminado para todos los modelos, con perfilado de memoria de grafos CUDA para dimensionar el caché KV automáticamente, muestreo repartido por lote (memoria de logits por paso reducida a 1/TP), prompt embeds y despacho cudagraph FULL con relleno. Model Runner V1 queda obsoleto y se prevé eliminarlo en v0.32.
+    - Caché de prefijos en Mamba con puntos de control internos de prellenado: mejora de TTFT del 9% al 25%.
+    - Nuevos modelos: Hy4-preview, Qwen3.8-Flash-Next, GraniteSWA / GraniteMoeSWA, NemotronH_Omni_Reasoning_V3, Kimi K3 NVFP4.
+    - Decodificación especulativa: estadísticas de aceptación por solicitud (`--per-request-spec-decode-metrics`), verificación adaptativa con logprobs y MLA disperso en SM100.
+    - Nuevos valores por defecto: all-reduce de FlashInfer activo para grupos CUDA TP (se desactiva con `VLLM_ALLREDUCE_USE_FLASHINFER=0`), `NONE_HASH` determinista en el caché de prefijos y nuevo control de admisión `--max-num-queued-reqs` / `--max-num-queued-tokens`.
+    - Cambios incompatibles: se eliminan diez arquitecturas de modelo obsoletas y el decodificador de vídeo PyAV; `python -m vllm.entrypoints.openai.api_server` queda obsoleto en favor de `vllm serve`.
+
+    **vLLM v0.28.0 (26-08-2026)**
+    - Nuevos valores por defecto: `max_num_batched_tokens` sube de 8192 a 16384, caché de prefijos activado por defecto en modelos Mamba y captura de grafos CUDA en Blackwell elevada a 1024.
+    - Maduración de Model Runner V2: desagregación E/P/D, descarga de pesos, grafos CUDA del codificador y `thinking_token_budget`.
+    - Descarga escalonada del caché KV, incluida la descarga a disco, con métricas de niveles.
+    - Gran trabajo de rendimiento para Kimi-K3 / DeepSeek V4 en kernels, paralelismo de contexto de decodificación y decodificación especulativa.
+    - Nuevos modelos: Muse Glimmer, Ling 3.0 Flash, Dots3 NOTE, Interns2mobius.
+    - Cambios incompatibles: bitsandbytes pasa a ser un plugin externo, Transformers sube a 5.15.0 y se eliminan `calculate_kv_scales` y `override_attention_dtype`.
+
+    v1.2.43: Model Console se actualiza a llm-init v1.7.19.
+
+    Se añade compatibilidad con GPU discretas AMD (`amd-gpu`) mediante ROCm. Chart 1.2.36: presupuesto de memoria de GPU al estilo Spark.
+
+    **Cambios**
+    - Nuevo modo de acelerador `amd-gpu` para tarjetas AMD discretas (Radeon AI PRO R9700 / gfx1201 y otras GPU ROCm)
+    - Imagen del motor en `amd-gpu`: `vllm/vllm-openai-rocm:v0.28.0`
+    - NVIDIA CUDA permanece en `vllm/vllm-openai:v0.27.1`; Spark permanece en la etiqueta aarch64
+    - Valores predeterminados para RDNA4: AITER C++/ASM desactivado, Triton FlashAttention activado y una sola GPU (`--tensor-parallel-size 1`)
+
+    Notas de versión detalladas:
+    https://github.com/vllm-project/vllm/releases
 
   fullDescription: |
     **NOTA IMPORTANTE**
@@ -16,24 +77,25 @@ spec:
     **Guía de configuración de variables de entorno**
     - `MODEL_SOURCE`: `hf://<repo>`. La fuente HuggingFace para descargar su modelo, por ejemplo `hf://Qwen/Qwen3.5-2B`. Use un repo que contenga archivos de pesos `.safetensors`. Opcionalmente añada `--include <file>` o `--revision <sha>`.
     - `MODEL_NAME`: `owner/repo`. El nombre de su modelo — use la cadena tras `hf://` en `MODEL_SOURCE`, por ejemplo `Qwen/Qwen3.5-2B`. También se usa como alias OpenAI y vLLM `--model`.
-    - `MODEL_MODE`: Seleccione `chat` para modelos de conversación o `embedding` para modelos de embeddings.
+    - `MODEL_MODE`: `chat` o `embedding`. Use `chat` para modelos conversacionales; para embedding, el chart añade automáticamente `--task embed`.
     - `MODEL_SUPPORTS`: Opciones de capacidad del modelo (Vision / Tools / Thinking / None). Elija lo que su modelo admite.
-    - `ENGINE_ARGS`: `--max-model-len 65536 --gpu-memory-utilization 0.9 --tensor-parallel-size 1 --max-num-batched-tokens 8192 --enable-prefix-caching --kv-cache-dtype fp8`. Flags CLI adicionales de vLLM. Separe varios pares `--key value` con espacios. https://docs.vllm.ai/en/v0.17.0/configuration/engine_args/
+    - `ENGINE_ARGS`: `--max-model-len 65536 --gpu-memory-utilization 0.9 --tensor-parallel-size 1 --max-num-batched-tokens 8192 --enable-prefix-caching --kv-cache-dtype fp8`. Flags CLI adicionales de vLLM. Separe varios pares `--key value` con espacios. En `amd-gpu` (RDNA4 / R9700), prefiera `--attention-backend ROCM_ATTN` y mantenga `--tensor-parallel-size 1`; no use `--kv-cache-dtype fp8` de forma predeterminada. Véase https://docs.vllm.ai/en/v0.17.0/configuration/engine_args/.
     - `LOG_LEVEL`: `debug`, `info`, `warn` o `error`. Nivel de log del contenedor llm-init.
-    - `VLLM_REQUIRED_GPU_MEMORY`: `8Gi`, `8192` o `8192Mi`. Memoria de modelo necesaria. En `nvidia` establece `nvidia.com/gpumem`; en `nvidia-gb10` dimensiona la memoria del pod para gpu-inject.
+    - `VLLM_REQUIRED_GPU_MEMORY`: `8Gi`, `8192` o `8192Mi`. Memoria de modelo necesaria. En `nvidia` establece `nvidia.com/gpumem`; en `nvidia-gb10` dimensiona la memoria del pod para gpu-inject; en `amd-gpu` e `intel-gpu` declara la cuota de VRAM discreta mediante la anotación de pod `gpu.bytetrade.io/required-gpu-memory`.
 
     **Cómo funciona**
-    Primero, `llm-init` descarga su modelo y lo prepara; luego vLLM empieza a servir el modelo cuando está listo. Ambas partes se ejecutan en Deployments separados pero comparten la caché HF y el estado de ejecución vía almacenamiento App Common.
+    Primero, `llm-init` descarga su modelo y lo prepara; luego vLLM empieza a servir el modelo cuando está listo. Ambos contenedores se ejecutan en el mismo Pod y comparten el directorio del modelo y el sentinel de readiness.
 
     **Stack**
     - **vLLM** (puerto 8000): ejecuta el modelo y sirve solicitudes API
     - **llm-init** (puerto 8090): descarga el modelo, muestra el progreso y proporciona la API OpenAI, con proxy a vLLM
 
     **Modos de acelerador**
-    | Modo | Dispositivo | Detalles |
+    | Mode           | Device            | Details                                                              |
     |----------------|-------------------|----------------------------------------------------------------------|
     | `nvidia`       | GPU (CUDA)        | Establezca `VLLM_REQUIRED_GPU_MEMORY`; ajuste `--gpu-memory-utilization` en ENGINE_ARGS |
     | `nvidia-gb10`  | GPU (Spark)       | Igual que `nvidia`; `--gpu-memory-utilization` desde ENGINE_ARGS (no se remapea automáticamente) |
+    | `amd-gpu`      | GPU (ROCm)        | AMD discreta (p. ej., Radeon AI PRO R9700 / gfx1201). Imagen `vllm/vllm-openai-rocm:v0.28.0`. Use `--attention-backend ROCM_ATTN` y `--tensor-parallel-size 1`. |
 
     **Almacenamiento del modelo**
     Todos los archivos del modelo se guardan en una carpeta compartida en `appCommon/huggingface`, montada como `/cache/hf/hub`. Todas las apps similares usan esta ubicación para modelos.
