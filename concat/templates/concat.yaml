@@ -24,22 +24,22 @@ spec:
       labels: {app: concat}
     spec:
       enableServiceLinks: false
-      initContainers:
-        - name: init-permissions
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          securityContext:
-            runAsUser: 0
-          command: [sh, -c, 'mkdir -p /config /projects && chown 1000:1000 /config /projects']
-          volumeMounts:
-            - {name: config, mountPath: /config}
-            - {name: projects, mountPath: /projects}
       containers:
         - name: concat
           image: beclab/harveyff-concat:0.2.2-olares-r9
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: [dbus-run-session, --, bash, -c]
+          args:
+            - |
+{{ .Files.Get "files/start-desktop.sh" | indent 14 }}
           env:
-            - {name: PUID, value: "1000"}
-            - {name: PGID, value: "1000"}
             - {name: TZ, value: UTC}
             - {name: AUTO_GPU, value: "false"}
             - {name: SLINT_WGPU_CPU, value: "1"}
@@ -61,7 +61,9 @@ spec:
             periodSeconds: 5
             failureThreshold: 60
           readinessProbe:
-            httpGet: {path: /healthz, port: api}
+            exec:
+              command: [sh, -ec, 'curl -fsS http://127.0.0.1:8080/healthz >/dev/null && curl -fsS http://127.0.0.1:3000/ >/dev/null && DISPLAY=:1 xdpyinfo >/dev/null']
+            timeoutSeconds: 4
             periodSeconds: 5
           volumeMounts:
             - {name: config, mountPath: /config}
