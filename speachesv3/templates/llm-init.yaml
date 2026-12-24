@@ -11,9 +11,8 @@
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $hfEndpoint := $oe.HF_ENDPOINT | default "" -}}
 {{- $hfToken := $oe.HF_TOKEN | default "" -}}
-{{- /* Per-release run-state hostPath so concurrent clones on the same node do
-       not collide on the sentinel. */ -}}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name -}}
+{{- /* Per-release run-state in Common so clones do not collide on the sentinel. */ -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -39,38 +38,78 @@ spec:
     spec:
       restartPolicy: Always
       volumes:
+        - name: legacy-run-state
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
+            type: DirectoryOrCreate
         # Shared cross-app HF Hub cache (App Common); image bakes HF_HUB_CACHE=/cache/hf/hub.
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
             type: DirectoryOrCreate
-        # Per-release sentinel / run-state dir (App Cache).
+        # Per-release sentinel / run-state dir (Common).
         - name: run-state
           hostPath:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
       initContainers:
-        # hostPath dirs are created root-owned; llm-init runs as UID 1000.
-        - name: init-chown
+        - name: migrate-run-state
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: docker.io/beclab/aboveos-busybox:1.37.0
           command:
             - sh
-            - -c
-            - "chown 1000:1000 /cache/hf/hub /run/llm-init || true"
+            - -ec
+            - |
+              mkdir -p /run/llm-init
+              echo "Configuration migration UID=$(id -u)"
+              if [ -f /run/llm-init/model-spec.json ]; then
+                exit 0
+              fi
+              if [ ! -x /legacy-run-state ]; then
+                echo "Cannot inspect legacy configuration. Check Cache directory permissions." >&2
+                exit 1
+              fi
+              if [ -f /legacy-run-state/model-spec.json ]; then
+                test -s /legacy-run-state/model-spec.json
+                # Publish the config last so an interrupted copy can be retried.
+                stage=/run/llm-init/.legacy-migration
+                rm -rf "$stage"
+              mkdir "$stage"
+                cp -R /legacy-run-state/. "$stage/"
+                mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
+                cp -R "$stage/." /run/llm-init/
+                rm -rf "$stage"
+                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
+              fi
           volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
+            - name: legacy-run-state
+              mountPath: /legacy-run-state
+              readOnly: true
             - name: run-state
               mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
       containers:
         - name: llm-init
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           # v1.2.x is the first line with comma multi-source (v1.1.0 only ever
           # fetches a single repo, which is why earlier the Kokoro source was
           # silently skipped). v1.2.3 also has the nullengine download-only path
           # (empty ENGINE_KIND).
-          image: docker.io/beclab/llm-init:v1.7.12
+          image: docker.io/beclab/llm-init:v1.7.21
           imagePullPolicy: IfNotPresent
           env:
             # Empty ENGINE_KIND selects download-only mode (nullengine).
@@ -84,11 +123,10 @@ spec:
               value: "Systran/faster-whisper-small"
             - name: MODEL_MODE
               value: "chat"
-            # Comma multi-source (v1.2.x): first segment is ROLE=main, the rest
-            # are ROLE=extra automatically and are pre-fetched before main. Both
-            # must be hf:// (ollama:// is rejected in download-only mode).
+            # Require each runtime file explicitly. A partial snapshot can
+            # otherwise pass the downloader's repository-level cache check.
             - name: MODEL_SOURCE
-              value: "hf://Systran/faster-whisper-small,hf://speaches-ai/Kokoro-82M-v1.0-ONNX"
+              value: "hf://Systran/faster-whisper-small --include README.md,hf://Systran/faster-whisper-small --include model.bin,hf://Systran/faster-whisper-small --include config.json,hf://Systran/faster-whisper-small --include tokenizer.json,hf://Systran/faster-whisper-small --include vocabulary.txt,hf://speaches-ai/Kokoro-82M-v1.0-ONNX --include README.md,hf://speaches-ai/Kokoro-82M-v1.0-ONNX --include model.onnx,hf://speaches-ai/Kokoro-82M-v1.0-ONNX --include voices.bin"
 {{- if $hfEndpoint }}
             - name: HF_ENDPOINT
               value: "{{ $hfEndpoint }}"
@@ -128,6 +166,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /cache/hf/hub/.locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:
