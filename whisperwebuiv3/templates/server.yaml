@@ -5,7 +5,7 @@
        /readyz before launching Gradio + the OpenAI-compatible API sidecar. */ -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $hfToken := $oe.HF_TOKEN | default "" -}}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -34,37 +34,20 @@ spec:
         bytetrade.io/terminal: whisperwebui
     spec:
       initContainers:
-        - name: init-permissions
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - |
-              mkdir -p /models/Whisper/faster-whisper /models/Diarization /outputs /configs /requests
-              chown 1000:1000 /models /models/Whisper /models/Whisper/faster-whisper /models/Diarization /outputs /configs /requests
-              for file in /configs/*.yaml; do
-                [ ! -f "$file" ] || chown 1000:1000 "$file"
-              done
-          securityContext:
-            runAsUser: 0
-          volumeMounts:
-            - name: models
-              mountPath: /models
-            - name: outputs
-              mountPath: /outputs
-            - name: configs
-              mountPath: /configs
-            - name: requests
-              mountPath: /requests
         - name: init-configs
-          image: "docker.io/beclab/harveyff-whisper-webui:v1.0.8-olares2"
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: "docker.io/beclab/harveyff-whisper-webui:v1.0.8-olares2"
           command:
             - sh
-            - -c
+            - -ec
             - |
+              echo "Config initialization UID=$(id -u)"
               if [ -z "$(ls -A /Whisper-WebUI/configs 2>/dev/null)" ]; then
                 echo "configs directory is empty, copying default configs..."
                 cp -r /Whisper-WebUI/configs_default/* /Whisper-WebUI/configs/
@@ -89,6 +72,13 @@ spec:
               mountPath: /Whisper-WebUI/configs
       containers:
         - name: whisperwebui
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/beclab/harveyff-whisper-webui:v1.0.8-olares2"
           envFrom:
             - configMapRef:
@@ -204,9 +194,6 @@ spec:
             - name: api-proxy-script
               mountPath: /Whisper-WebUI/whisper_openai_api.py
               subPath: whisper_openai_api.py
-          securityContext:
-            runAsUser: 1000
-            runAsGroup: 1000
       volumes:
         - name: requests
           hostPath:
@@ -265,6 +252,10 @@ spec:
     spec:
       restartPolicy: Always
       volumes:
+        - name: legacy-run-state
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
+            type: DirectoryOrCreate
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
@@ -274,21 +265,58 @@ spec:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
       initContainers:
-        - name: init-chown
+        - name: migrate-run-state
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: docker.io/beclab/aboveos-busybox:1.37.0
           command:
             - sh
-            - -c
-            - "chown 1000:1000 /cache/hf/hub /run/llm-init || true"
+            - -ec
+            - |
+              mkdir -p /run/llm-init
+              echo "Configuration migration UID=$(id -u)"
+              if [ -f /run/llm-init/model-spec.json ]; then
+                exit 0
+              fi
+              if [ ! -x /legacy-run-state ]; then
+                echo "Cannot inspect legacy configuration. Check Cache directory permissions." >&2
+                exit 1
+              fi
+              if [ -f /legacy-run-state/model-spec.json ]; then
+                test -s /legacy-run-state/model-spec.json
+                # Publish the config last so an interrupted copy can be retried.
+                stage=/run/llm-init/.legacy-migration
+                rm -rf "$stage"
+                mkdir "$stage"
+                cp -R /legacy-run-state/. "$stage/"
+                mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
+                cp -R "$stage/." /run/llm-init/
+                rm -rf "$stage"
+                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
+              fi
           volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
+            - name: legacy-run-state
+              mountPath: /legacy-run-state
+              readOnly: true
             - name: run-state
               mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
       containers:
         - name: llm-init
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: docker.io/beclab/llm-init:v1.7.21
           imagePullPolicy: IfNotPresent
           env:
@@ -337,6 +365,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /cache/hf/hub/.locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:
