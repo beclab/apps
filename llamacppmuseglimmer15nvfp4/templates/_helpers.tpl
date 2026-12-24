@@ -18,5 +18,5 @@
 {{- end -}}
 {{- end -}}
 {{- define "llamacppmuseglimmer15nvfp4.engineArgs" -}}
-{{- . | trim | default "-c 1048576 -np 4 --no-kv-unified --no-context-shift -ngl all -ngld all -fa on --fit off -ctk q4_0 -ctv q4_0 -ctkd q4_0 -ctvd q4_0 --spec-type draft-dflash2 --spec-draft-n-max 15 -b 512 -ub 256 --cache-prompt --cache-ram 0 --ctx-checkpoints 0 --image-max-tokens 512 --jinja --reasoning-effort low --timeout 3600 --no-webui" -}}
+{{- . | trim | default "-np 4 --kv-unified --kv-unified-per-slot 262144 --no-context-shift -ngl all -ngld all -fa on --fit off -ctk q4_0 -ctv q4_0 -ctkd q4_0 -ctvd q4_0 --spec-type draft-dflash2 --spec-draft-n-max 15 -b 512 -ub 256 --cache-prompt --cache-ram 0 --ctx-checkpoints 0 --image-max-tokens 512 --jinja --reasoning-effort low --timeout 3600 --no-webui" -}}
 {{- end -}}
