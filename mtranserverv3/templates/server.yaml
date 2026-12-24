@@ -30,23 +30,15 @@ spec:
       labels:
         app: mtranserverv3
     spec:
-      initContainers:
-        - name: init-chmod-data
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - "-c"
-            - |
-              mkdir -p /models /configs
-              chown -R 1000:1000 /models /configs
-              chmod -R 775 /models /configs
-          volumeMounts:
-            - name: models-data
-              mountPath: /models
-            - name: models-config
-              mountPath: /configs
       containers:
         - name: mtranserverv3
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: docker.io/xxnuo/mtranserver:4.0.33
           imagePullPolicy: IfNotPresent
           env:
@@ -77,6 +69,19 @@ spec:
               echo "All model files are ready."
               {{- end }}
 
+              # The old server created root-owned files after its permission init.
+              # Preserve their contents and replace only read-only regular files.
+              for file in /app/configs/*; do
+                if [ -L "$file" ]; then echo "Unsafe config link: $file" >&2; exit 1; fi
+                [ -f "$file" ] && [ ! -w "$file" ] || continue
+                tmp=$(mktemp /app/configs/.migrate.XXXXXX)
+                trap 'rm -f "$tmp"' EXIT
+                cat "$file" > "$tmp"
+                cmp -s "$file" "$tmp"
+                mv -f "$tmp" "$file"
+                trap - EXIT
+                echo "Migrated read-only config as UID $(id -u)"
+              done
               echo "Starting application..."
               exec node main.js
           resources:
@@ -116,7 +121,7 @@ metadata:
     app: {{ .Release.Name }}-download-models
 spec:
   ttlSecondsAfterFinished: 100
-  backoffLimit: 3
+  backoffLimit: 12
   template:
     metadata:
       labels:
@@ -138,6 +143,13 @@ spec:
             - "-c"
           args:
             - |
+              echo "Model downloader UID=$(id -u)"
+              # Only discard a legacy partial archive that this user cannot resume.
+              partial=/app/downloader-tmp/mtranserver_models.tar.zst.tmp
+              if [ -L "$partial" ] || { [ -f "$partial" ] && [ ! -w "$partial" ]; }; then
+                rm -f "$partial" || exit 1
+                echo "Discarded an incompatible partial model download"
+              fi
               {{- range $i, $model := .Values.models }}
               echo "${CDN_HOST}/{{ $model.name }} {{ $model.output }} {{ $model.md5 }}" {{ if eq $i 0 }} > {{ else }} >> {{ end }} /app/tasks/tasks.txt && \
               {{- end }}
@@ -159,7 +171,12 @@ spec:
               mountPath: /app/tasks
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       volumes:
         - name: downloader-tmp-vol
           hostPath:
