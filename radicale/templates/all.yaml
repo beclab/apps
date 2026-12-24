@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: radicale
     app.kubernetes.io/version: "3.9.0.0"
-    helm.sh/chart: radicale-1.0.16
+    helm.sh/chart: radicale-1.0.17
   annotations:
 spec:
   type: ClusterIP
@@ -33,7 +33,7 @@ metadata:
     app.kubernetes.io/managed-by: Helm
     app.kubernetes.io/name: radicale
     app.kubernetes.io/version: "3.9.0.0"
-    helm.sh/chart: radicale-1.0.16
+    helm.sh/chart: radicale-1.0.17
 spec:
   revisionHistoryLimit: 3
   replicas: {{ .Values.workloads.radicale.replicaCount }}
@@ -53,26 +53,41 @@ spec:
       automountServiceAccountToken: true
       dnsPolicy: ClusterFirst
       enableServiceLinks: true
+      # Group 2999 lets the app user read collections written by 1.0.16 and
+      # earlier, which ran Radicale as UID/GID 2999.
       securityContext:
         fsGroup: 2999
       initContainers:
-        - name: fix-permissions
-          image: "docker.io/beclab/aboveos-busybox:1.37.0"
+        # Each file or folder still owned by another user is replaced by a copy
+        # owned by the app user. A replaced folder, which cannot be emptied, is
+        # kept beside it as *.old-owner-backup.
+        - name: migrate-ownership
+          image: "docker.io/beclab/tomsquest-docker-radicale:3.9.0.0"
           command:
-            - sh
-            - "-c"
+            - python3
+            - -c
           args:
             - |
-              mkdir -p /data/collections
-              chown -R 2999:2999 /data
-              chmod -R 770 /data
+{{ .Files.Get "files/migrate_ownership.py" | indent 14 }}
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: radicale-data
               mountPath: /data
       containers:
         - name: radicale
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/beclab/tomsquest-docker-radicale:3.9.0.0"
           imagePullPolicy: IfNotPresent
           resources:
