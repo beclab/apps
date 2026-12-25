@@ -8,7 +8,7 @@
 {{- $modelSource := $oe.MODEL_SOURCE | default (include "surya2ocr.modelSource" .) -}}
 {{- $modelName := $oe.MODEL_NAME | default (include "surya2ocr.modelName" .) -}}
 {{- $modelMode := $oe.MODEL_MODE | default "ocr" -}}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 {{- $llmInitTag := include "surya2ocr.llmInitTag" . -}}
 ---
 # OCR mode rejects non-empty ENGINE_ARGS on the llm-init container.
@@ -34,6 +34,10 @@ spec:
     spec:
       restartPolicy: Always
       volumes:
+        - name: legacy-run-state
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
+            type: DirectoryOrCreate
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
@@ -43,22 +47,55 @@ spec:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
       initContainers:
-        - name: init-chown
+        - name: migrate-run-state
           image: docker.io/beclab/aboveos-busybox:1.37.0
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           command:
             - sh
-            - -c
-            - "mkdir -p /cache/hf/hub/.locks && chown -R 1000:1000 /cache/hf/hub /run/llm-init || true"
+            - -ec
+            - |
+              echo "Configuration migration UID=$(id -u)"
+              mkdir -p /run/llm-init
+              if [ -f /run/llm-init/model-spec.json ]; then
+                exit 0
+              fi
+              if [ -f /legacy-run-state/model-spec.json ]; then
+                # Publish the config last so an interrupted copy can be retried.
+                stage=/run/llm-init/.legacy-migration
+                # Discard only interrupted staging files before retrying.
+                rm -rf "$stage"
+                mkdir "$stage"
+                cp -R /legacy-run-state/. "$stage/"
+                mv "$stage/model-spec.json" /run/llm-init/.model-spec.migrating
+                cp -R "$stage/." /run/llm-init/
+                rm -rf "$stage"
+                mv /run/llm-init/.model-spec.migrating /run/llm-init/model-spec.json
+              fi
           volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
+            - name: legacy-run-state
+              mountPath: /legacy-run-state
+              readOnly: true
             - name: run-state
               mountPath: /run/llm-init
-          securityContext:
-            runAsUser: 0
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
       containers:
         - name: llm-init
           image: docker.io/beclab/llm-init:{{ $llmInitTag }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           env:
             - name: ENGINE_KIND
@@ -110,6 +147,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /cache/hf/hub/.locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:
