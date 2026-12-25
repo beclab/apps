@@ -13,16 +13,22 @@ data:
     ENGINE=llamacpp
     # Wait for llm-init to publish shared helpers; the Deployments start independently.
     WRAPPER_COMMON=${WRAPPER_COMMON:-"$(dirname "$0")/common.sh"}
+    # Shared storage can briefly report a file that cannot yet be opened.
+    _common_copy=$(mktemp "${TMPDIR:-/tmp}/llm-common.XXXXXX")
     _wc=0
-    while [ ! -f "$WRAPPER_COMMON" ] && [ "$_wc" -lt "${WRAPPER_COMMON_WAIT:-3600}" ]; do
+    while ! cp "$WRAPPER_COMMON" "$_common_copy" 2>/dev/null; do
+        if [ "$_wc" -ge "${WRAPPER_COMMON_WAIT:-3600}" ]; then
+            rm -f "$_common_copy"
+            printf '[wrapper] %s could not be read\n' "$WRAPPER_COMMON" >&2
+            exit 1
+        fi
         printf '[wrapper] waiting for %s (elapsed=%ss)\n' "$WRAPPER_COMMON" "$_wc"
         sleep 5
         _wc=$((_wc + 5))
     done
-    [ -f "$WRAPPER_COMMON" ] || { printf '[wrapper] %s never appeared\n' "$WRAPPER_COMMON" >&2; exit 1; }
-    unset _wc
-    # shellcheck source=common.sh
-    . "$WRAPPER_COMMON"
+    . "$_common_copy"
+    rm -f "$_common_copy"
+    unset _wc _common_copy
 
     wait_for_sentinel
     wait_for_engine_args_handoff
@@ -77,11 +83,18 @@ data:
 
         ARGV=""
         HAS_MMPROJ=0
+        SKIP_PREDICT_VALUE=0
         if [ -n "${ENGINE_ARGS:-}" ]; then
             # shellcheck disable=SC2086
             set -- $ENGINE_ARGS
             for tok in "$@"; do
+                if [ "$SKIP_PREDICT_VALUE" -eq 1 ]; then
+                    SKIP_PREDICT_VALUE=0
+                    continue
+                fi
                 case "$tok" in
+                    -n|--predict) SKIP_PREDICT_VALUE=1 ;;
+                    -n=*|--predict=*) ;;
                     --mmproj) HAS_MMPROJ=1; ARGV="$ARGV $tok" ;;
                     -*)       ARGV="$ARGV $tok" ;;
                     LLAMA_ARG_*=*) export "$tok" && log "engine_args export: $tok" ;;
@@ -90,6 +103,10 @@ data:
                 esac
             done
         fi
+
+        # One setting controls both the adapter request and the engine default.
+        # Remove any legacy prediction flag from ENGINE_ARGS before appending it.
+        ARGV="$ARGV --predict ${OCR_MAX_OUTPUT_TOKENS:-12288}"
 
         if [ "$HAS_MMPROJ" -eq 0 ]; then
             MMPROJ=""

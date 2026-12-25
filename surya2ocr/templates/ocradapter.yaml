@@ -1,7 +1,10 @@
+{{- $intel := eq (include "surya2ocr.gpuType" .) "intel-gpu" -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $modelName := $oe.MODEL_NAME | default (include "surya2ocr.modelName" .) -}}
 {{- $pipeline := $oe.OCR_PIPELINE | default "surya2" -}}
 {{- $maxInflight := $oe.OCR_MAX_INFLIGHT | default "1" -}}
+{{- $maxOutputTokens := $oe.OCR_MAX_OUTPUT_TOKENS | default "12288" -}}
+{{- $vlmRequestTimeout := $oe.OCR_VLM_REQUEST_TIMEOUT | default "180s" -}}
 {{- $pdfStrategy := $oe.OCR_PDF_STRATEGY | default "vision" -}}
 {{- $defaultFormat := $oe.OCR_DEFAULT_FORMAT | default "text" -}}
 {{- $logLevel := $oe.LOG_LEVEL | default "info" -}}
@@ -34,21 +37,36 @@ spec:
           hostPath:
             path: "{{ $spoolHostPath }}"
             type: DirectoryOrCreate
+{{- if $intel }}
+        - name: pdf-fonts
+          emptyDir: {}
+      # The adapter has no fallback fonts for PDFs that omit standard Latin fonts.
       initContainers:
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - -c
-            - "mkdir -p /var/ocr-spool && chown -R 1000:1000 /var/ocr-spool || true"
-          volumeMounts:
-            - name: ocr-spool
-              mountPath: /var/ocr-spool
+        - name: prepare-pdf-fonts
+          image: {{ include "surya2ocr.llamacppImage" . | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-ec", "cp /usr/share/fonts/truetype/dejavu/*.ttf /fonts/"]
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: pdf-fonts
+              mountPath: /fonts
+{{- end }}
       containers:
         - name: ocradapter
           image: {{ include "surya2ocr.ocrAdapterImage" . }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           env:
             - name: MODEL_NAME
@@ -67,6 +85,10 @@ spec:
               value: "/var/ocr-spool"
             - name: OCR_MAX_INFLIGHT
               value: "{{ $maxInflight }}"
+            - name: OCR_MAX_OUTPUT_TOKENS
+              value: "{{ $maxOutputTokens }}"
+            - name: OCR_VLM_REQUEST_TIMEOUT
+              value: "{{ $vlmRequestTimeout }}"
             - name: OCR_PDF_STRATEGY
               value: "{{ $pdfStrategy }}"
             - name: OCR_DEFAULT_FORMAT
@@ -79,6 +101,11 @@ spec:
           volumeMounts:
             - name: ocr-spool
               mountPath: /var/ocr-spool
+{{- if $intel }}
+            - name: pdf-fonts
+              mountPath: /usr/share/fonts/truetype/dejavu
+              readOnly: true
+{{- end }}
           resources:
             requests:
               cpu: 100m
