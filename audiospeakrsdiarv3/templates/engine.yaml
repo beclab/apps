@@ -4,12 +4,30 @@
 {{- end }}
 {{- $olaresEnv := .Values.olaresEnv | default dict }}
 {{- $modelName := (get $manifestEnvs "MODEL_NAME") | default $olaresEnv.MODEL_NAME }}
-{{- $modelMode := (get $manifestEnvs "MODEL_MODE") | default $olaresEnv.MODEL_MODE }}
 {{- $modelSupports := (get $manifestEnvs "MODEL_SUPPORTS") | default $olaresEnv.MODEL_SUPPORTS }}
 {{- $modelSource := (get $manifestEnvs "MODEL_SOURCE") | default $olaresEnv.MODEL_SOURCE }}
 {{- $logLevel := $olaresEnv.LOG_LEVEL | default (get $manifestEnvs "LOG_LEVEL") | default .Values.logLevel }}
-{{- $engineArgs := $olaresEnv.ENGINE_ARGS | default (get $manifestEnvs "ENGINE_ARGS") | default .Values.model.engineArgs | trim }}
-{{- $executionMode := $olaresEnv.EXECUTION_MODE | default (get $manifestEnvs "EXECUTION_MODE") | default .Values.model.executionMode }}
+{{- /* Empty ENGINE_ARGS keeps the manifest/model flags and leaves segmentation batching on.
+       A filled box replaces them. --execution-mode is still appended below. */ -}}
+{{- $userArgs := trim ($olaresEnv.ENGINE_ARGS | default "") -}}
+{{- $engineArgs := $userArgs -}}
+{{- if eq $userArgs "" -}}
+{{- $engineArgs = (get $manifestEnvs "ENGINE_ARGS") | default .Values.model.engineArgs | default "" | trim -}}
+{{- end -}}
+{{- $gpuType := .Values.gpu | default "" }}
+{{- if not $gpuType }}
+{{- if .Values.GPU }}{{- $gpuType = .Values.GPU.Type | default "nvidia" }}{{- else }}{{- $gpuType = "nvidia" }}{{- end }}
+{{- end }}
+{{- $intel := or (eq $gpuType "intel") (eq $gpuType "intel-gpu") }}
+{{- $requestedMode := $olaresEnv.EXECUTION_MODE | default (get $manifestEnvs "EXECUTION_MODE") | default "auto" }}
+{{- $executionMode := $requestedMode }}
+{{- if eq $gpuType "cpu" }}
+{{- $executionMode = "cpu" }}
+{{- else if $intel }}
+{{- $executionMode = "openvino" }}
+{{- else if or (eq $executionMode "auto") (eq $executionMode "openvino") }}
+{{- $executionMode = .Values.model.executionMode | default "cuda" }}
+{{- end }}
 {{- $engineArgs = printf "%s --execution-mode %s" $engineArgs $executionMode | trim }}
 {{- $hfEndpoint := $olaresEnv.HF_ENDPOINT | default .Values.hf.endpoint }}
 {{- $hfToken := $olaresEnv.HF_TOKEN | default "" }}
@@ -18,18 +36,18 @@
 {{- $cpuLimit := $olaresEnv.CPU_LIMIT | default (get $manifestEnvs "CPU_LIMIT") | trim }}
 {{- $memLimit := $olaresEnv.MEMORY_LIMIT | default (get $manifestEnvs "MEMORY_LIMIT") | trim }}
 {{- $gpuRaw := $olaresEnv.REQUIRED_GPU_MEMORY | default (get $manifestEnvs "REQUIRED_GPU_MEMORY") | trim }}
-{{- $wantGpu := and (ne $gpuRaw "") (ne $gpuRaw "0") }}
-{{- $gpuType := .Values.gpu | default "" }}
-{{- if not $gpuType }}
-{{- if .Values.GPU }}{{- $gpuType = .Values.GPU.Type | default "nvidia" }}{{- else }}{{- $gpuType = "nvidia" }}{{- end }}
-{{- end }}
+{{- $wantGpu := and (ne $gpuRaw "") (ne $gpuRaw "0") (ne $gpuType "cpu") }}
 {{- $unifiedMem := and $wantGpu (eq $gpuType "nvidia-gb10") }}
 {{- if $unifiedMem }}
 {{- $gpuMiB := include "llmbase.gpuMiB" $gpuRaw }}
 {{- $memRequest = printf "%sMi" $gpuMiB }}
 {{- $memLimit = printf "%sMi" $gpuMiB }}
 {{- end }}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name }}
+{{- if eq $gpuType "intel" }}
+{{- $memRequest = "2Gi" }}
+{{- $memLimit = "12Gi" }}
+{{- end }}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name }}
 {{- if not $modelName }}
 {{-   fail "MODEL_NAME resolves to nothing: the manifest's envs block is the source and it has no default" }}
 {{- end }}
@@ -43,8 +61,10 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app: audiospeakrsdiarv3
+    {{- if or $intel $wantGpu }}
   annotations:
     applications.app.bytetrade.io/gpu-inject: "audio-speakrs-speaker-diarization-community-1"
+  {{- end }}
 spec:
   replicas: {{ .Values.workloads.audiospeakrsdiarv3.replicaCount }}
   strategy:
@@ -60,9 +80,19 @@ spec:
         app: audiospeakrsdiarv3
         app.bytetrade.io/shared-entrance: "true"
     spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
       containers:
         - name: audio-speakrs-speaker-diarization-community-1
-          image: "docker.io/beclab/audio-speakrs:sha-48adf68"
+          image: "{{ if $intel }}docker.io/beclab/audio-speakrs-ov:v1.1.28{{ else }}docker.io/beclab/audio-speakrs:v1.1.28{{ end }}"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/bin/sh", "/wrappers/speakrs.sh"]
           env:
@@ -97,7 +127,7 @@ spec:
             - name: PGID
               value: "1000"
             - name: GPU_TYPE
-              value: nvidia
+              value: {{ if or (eq $gpuType "cpu") $intel }}{{ $gpuType }}{{ else }}nvidia{{ end }}
             - name: GPU_CORE_UTILIZATION_POLICY
               value: disable
           ports:
@@ -109,7 +139,7 @@ spec:
               mountPath: /cache/hf/hub
             - name: run-state
               mountPath: /run/llm-init
-              readOnly: true   # this side only waits on the sentinel; llm-init is the writer
+              readOnly: true
             - name: wrappers
               mountPath: /wrappers
               readOnly: true

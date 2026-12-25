@@ -6,9 +6,9 @@ metadata:
   name: audiospeakrsdiarv3
   appid: audiospeakrsdiarv3
   title: Speakrs Diarization
-  description: A local model for accurate speaker-turn separation in recordings
+  description: A local service that labels speakers and marks when they speak in recordings
   icon: https://app.cdn.olares.com/appstore/audioengines/avencera/icon.png
-  version: "0.0.34"
+  version: "0.0.46"
   categories:
     - AI
     - models
@@ -17,7 +17,8 @@ metadata:
     - audio
 
 spec:
-  versionName: "0.0.34"
+  runAsUser: true
+  versionName: "0.0.44"
   onlyAdmin: true
   developer: Avencera
   website: https://avencera.com
@@ -35,18 +36,33 @@ spec:
   license:
     - text: Apache-2.0
       url: https://github.com/avencera/speakrs/blob/master/LICENSE
+  upgradeDescription: |
+    **0.0.46**
+
+    Your existing model settings are kept. If Common has no configuration, the app copies it from the local cache and leaves the original intact. Requires Olares 1.12.7 or later.
+
+    **0.0.45**
+
+    Store runtime state in Common for cross-node operation. Prefer existing Common configuration; otherwise migrate local legacy Cache or initialize in Common. Retry shared helper reads during engine startup.
+
+    **0.0.42**
+
+    A requested speaker count no longer makes the request fail. The engine still decides the number of speakers from the recording, and the result lists the count it ignored.
+
   fullDescription: |
-    Speakrs Diarization separates a recording into speaker turns and marks when each person speaks. It assigns anonymous labels rather than identifying people by name. This app uses the accuracy-focused pipeline and runs locally with ONNX Runtime.
+    Speakrs Diarization processes recordings locally to mark when each speaker talks. It groups speech segments under anonymous speaker labels, without identifying people by name. Compatible Olares applications can use these results to distinguish speakers in a recording.
 
     **Key features**
 
     - Detect speech and changes between speakers.
-    - Assign consistent anonymous labels across a recording.
-    - Process segmentation, speaker embeddings, and clustering in one pipeline.
-    - Choose a more accurate or a faster processing mode after install.
-    - Make diarization results available to compatible Olares applications.
+    - Assign consistent anonymous speaker labels across a recording.
+    - On NVIDIA installations, choose between accuracy-focused and faster processing; the faster mode can reduce accuracy.
 
-    A compatible NVIDIA GPU with at least `3Gi` of GPU memory is required. GTX 10-series, Tesla P100, and V100 cards are not supported.
+    **Before you install**
+
+    Choose CPU, NVIDIA GPU, or Intel GPU processing at installation. NVIDIA GPUs must use the Turing architecture or newer. Intel installations require a working Intel GPU and do not automatically fall back to the CPU. To use CPU processing instead, reinstall with the CPU compute mode.
+
+    [Speakrs documentation](https://docs.rs/speakrs)
   supportArch:
     - amd64
     - arm64
@@ -72,6 +88,38 @@ spec:
       limitedMemory: 7Gi
       requiredDisk: 2Gi
       limitedDisk: 20Gi
+
+    - mode: cpu
+      supportMultiCard: false
+      supportMultiNodes: false
+      requiredCpu: "1"
+      limitedCpu: "5"
+      requiredMemory: 3328Mi
+      limitedMemory: 12Gi
+      requiredDisk: 2Gi
+      limitedDisk: 20Gi
+
+    - mode: intel
+      supportMultiCard: false
+      supportMultiNodes: false
+      requiredCpu: "1"
+      limitedCpu: "5"
+      requiredMemory: 2304Mi
+      limitedMemory: 16Gi
+      requiredDisk: 2Gi
+      limitedDisk: 20Gi
+
+    - mode: intel-gpu
+      supportMultiCard: false
+      supportMultiNodes: false
+      requiredCpu: "1"
+      limitedCpu: "5"
+      requiredMemory: 3Gi
+      limitedMemory: 12Gi
+      requiredDisk: 2Gi
+      limitedDisk: 20Gi
+      requiredGPUMemory: 3Gi
+      limitedGPUMemory: 3Gi
 
 envs:
   - envName: MODEL_SOURCE
@@ -168,15 +216,37 @@ envs:
     type: string
     editable: true
     applyOnChange: true
-    default: cuda
+    default: auto
     options:
+      - title: Match the compute mode (auto)
+        value: auto
       - title: Accurate (cuda)
         value: cuda
       - title: Fast (cuda-fast)
         value: cuda-fast
-    description: "Accuracy against speed. `cuda` matches pyannote's accuracy and runs about
+      - title: CPU (cpu)
+        value: cpu
+      - title: Intel GPU (openvino)
+        value: openvino
+    description: "Accuracy against speed. `auto`, the default, follows the compute mode chosen
+      at install: a CPU install runs `cpu`, an Intel install runs `openvino`, an NVIDIA install
+      runs `cuda`. It exists because the
+      platform supplies this setting's default on every install, including the validation pass
+      the store makes for each compute mode a manifest declares -- so without a value that means
+      \"whatever fits\", a CPU install carries a CUDA mode it cannot run and there is no way to
+      tell that apart from an installer who asked for one. An NVIDIA install is the only one
+      where this setting decides anything: `cuda`, `cuda-fast` and `cpu` all run there, while
+      `openvino` does not and falls back to `cuda`. On a CPU or an Intel install the engine runs
+      the mode that fits the hardware whatever is selected here, because the platform also
+      re-sends the value it remembers from an earlier install, and a chart cannot tell that
+      from a deliberate choice. Choosing `cpu` on an NVIDIA install does not give the card
+      back: the reservation is made by the compute mode when the app is installed, so it is
+      still held while the engine runs on the processor.
+      `cuda` matches pyannote's accuracy and runs about
       1.8x faster than it. `cuda-fast` runs about 3.6x faster by stepping the segmentation
-      window 2s instead of 1s, and costs 0.3-1.0 DER points -- the cost is speaker confusion
+      window 2s instead of 1s, and costs 0.3-1.0 DER points. That trade is offered on NVIDIA
+      only: there is no fast variant of the CPU or Intel modes, so on those the speed this
+      setting can buy is none -- the cost is speaker confusion
       and grows with how densely speakers overlap, so it is small on clean single-speaker-at-
       a-time audio and around a point on far-field meetings. Changing this restarts the engine
       and reloads the model. The first request after any restart costs about 50
@@ -211,8 +281,12 @@ envs:
       drops speech bursts shorter than it; --exclusive returns non-overlapping turns by
       default. A caller may override those four per request. --max-audio-seconds (default
       14400, four hours) caps clip length; this engine holds the whole clip in memory, so
-      raising it past what MEMORY_LIMIT covers turns a long upload into an OOM kill. The
-      execution mode is NOT set here -- it has its own setting above. A flag this engine does
+      raising it past what MEMORY_LIMIT covers turns a long upload into an OOM kill. On an
+      Intel install, --openvino-batching off runs segmentation one window at a time instead of
+      through the batched model prepared at startup; it is there for measuring, about 4x
+      slower on integrated graphics, and on is the default. An empty box leaves batching on.
+      Filling this replaces the flags typed here; the chart still appends --execution-mode
+      from the setting above. A flag this engine does
       not take is ignored with a warning in the log, not an error."
 
 permission:
