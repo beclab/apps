@@ -1,42 +1,48 @@
 metadata:
-  title: llama.cppエンジンベース
-  description: 汎用llama.cppエンジン基盤。インストール時に環境変数で任意のGGUFモデルを選ぶ
+  description: "汎用 llama.cpp エンジンベース。インストール時に env で任意の GGUF モデルを選択. llm-init と推論エンジンは Common を介して実行状態を共有し、異なるノードで動作できます。"
+  title: llama.cpp Engine Base
 
 spec:
   upgradeDescription: |
-    `MODEL_MODE` に、関連度順に文書を並べ替える Rerank を追加しました。
+    **1.2.51**
 
-    モデルコンソール（llm-init）を v1.5.0 から v1.7.29 に更新します。アップグレード時に既存のコンソール設定と実行状態を `appCommon/llm-init-run/<release>` にコピーします。ダウンロード済みのモデルは引き続き `appCommon/huggingface` に保存されます。
+    - Olares 1.12.7 以降が必要です。新しいインスタンスでは、NVIDIA に加えて AMD と Intel のディスクリート GPU も選べます。
+    - テンプレートを更新しても、既存のインスタンスのバージョンと設定は変わりません。新しいインスタンスはモデルファイルを共有し、設定はインスタンスごとに Common に保存します。従来の Cache ディレクトリから設定は自動で引き継がれません。
+    - 推論エンジンとモデルコンソールは root 権限なしで動作します。
+
+    **1.2.43**
+
+    - `MODEL_MODE` で Rerank を選ぶと、関連性の高い順に文書を並べ替えられます。`ENGINE_ARGS` を変更すると、モデルコンソールがエンジンの処理能力とリクエストの上限を自動で更新します。
 
   fullDescription: |
-    **重要**  
-    このアプリはテンプレートであり、単体では使えません。使うには、次の環境変数を設定して特定のモデルを接続します。
+    **重要なお知らせ**  
+    このアプリはテンプレートであり、単体では使えません。下の環境変数を設定して特定モデルを接続してください。
 
-    **環境変数の設定**
-    - `MODEL_SOURCE`: `hf://<repo> --include <file>.gguf`。モデルのダウンロード元です。分割ファイルでは最初の部分だけを含めます。視覚言語モデルでは、カンマでプロジェクタを追加します。例: `hf://<repo> --include model.gguf,hf://<repo> --include mmproj-F16.gguf`。
-    - `MODEL_NAME`: `owner/repo:quant`。`owner/repo:quant`形式のモデル名です。例: `unsloth/Qwen3.5-2B-GGUF:UD-Q4_K_XL`。OpenAIの別名としても使われます。
+    **環境変数セットアップガイド**
+    - `MODEL_SOURCE`: `hf://<repo> --include <file>.gguf`。モデルのダウンロード元。分割ファイルは先頭パートのみ; ビジョン言語モデルはカンマでプロジェクタを追加。例: `hf://<repo> --include model.gguf,hf://<repo> --include mmproj-F16.gguf`。
+    - `MODEL_NAME`: `owner/repo:quant`。`owner/repo:quant` 形式のモデル名。例: `unsloth/Qwen3.5-2B-GGUF:UD-Q4_K_XL`。OpenAI エイリアスとしても使用。
     - `MODEL_MODE`: `chat`、`embedding`または`rerank`。embeddingを選ぶと、Chartが`--embedding`を自動で追加します。`rerank` を選ぶ場合はリランクモデルを使用し、`ENGINE_ARGS` に `--reranking` を追加してください。
-    - `MODEL_SUPPORTS`: モデルの能力オプション（Vision / Tools / Thinking / None）。モデルが対応するものを選びます。必須です。
-    - `ENGINE_ARGS`: `-c 8192 -ngl all -fa on`。llama.cppの追加オプションです。例: `-c 8192 -ngl all -fa on`。GPUをすべて使うには`-ngl all`を追加します。`LLAMA_ARG_*=val`のような値も使えます。
-    - `LOG_LEVEL`: `debug`、`info`、`warn`、または`error`。ログレベルです。`debug`、`info`、`warn`、`error`から選びます。
-    - `LLAMACPP_REQUIRED_GPU_MEMORY`: `8Gi`、`8192`、または`8192Mi`。モデルに必要なメモリです。`8Gi`、`8192`、`8192Mi`のような値を受け付けます。NVIDIAでは`nvidia.com/gpumem`をMiBで設定し、SparkではPodのメモリを設定します。
+    - `MODEL_SUPPORTS`: モデル能力（Vision / Tools / Thinking / None）。モデルが対応するものを選択。必須。
+    - `ENGINE_ARGS`: `-c 8192 -ngl all -fa on`。`-c 8192 -ngl all -fa on` などの追加 llama.cpp オプション。GPU をフルに使うには `-ngl all`。`LLAMA_ARG_*=val` 形式も可。
+    - `LOG_LEVEL`: `debug`、`info`、`warn`、または `error`。ログレベルは `debug`、`info`、`warn`、`error` から選択。
+    - `LLAMACPP_REQUIRED_GPU_MEMORY`: `8Gi`、`8192`、または `8192Mi`。必要なモデルメモリ。`8Gi`、`8192`、`8192Mi` などの値を使用可能。NVIDIA では MiB 単位の `nvidia.com/gpumem` を設定; Spark ではポッドメモリを設定; `amd-gpu` と `intel-gpu` では Pod アノテーション `gpu.bytetrade.io/required-gpu-memory` でディスクリート VRAM クォータを宣言。
 
-    **動作**
-    まず`llm-init`がモデルをダウンロードして準備します。準備ができると、`llama.cpp`がモデルの提供を始めます。この2つは別々に動きますが、ファイルと進捗情報を共有します。
+    **動作の仕組み**
+    まず `llm-init` がモデルをダウンロードして準備し、準備ができたら `llama.cpp` がサービングを開始します。両者は別々に動作しますが、ファイルと進捗情報を共有します。
 
-    **構成**
-    - **llama.cpp**: モデルを実行し、APIリクエストに応答します（ポート8081）
-    - **llm-init**: モデルをダウンロードし、進捗を表示し、ポート8090でOpenAI APIを提供して`llamacpp`へ中継します
+    **スタック**
+    - **llama.cpp**: モデルを実行し API リクエストを処理（ポート 8081）
+    - **llm-init**: モデルをダウンロードし、進捗を表示し、ポート 8090 で OpenAI API を提供して `llamacpp` へプロキシ。
 
-    **アクセラレータのモード**
+    **アクセラレータモード**
     | モード         | デバイス          | 詳細                                                               |
     |----------------|-------------------|---------------------------------------------------------------------|
-    | `nvidia`       | GPU (CUDA)        | `LLAMACPP_REQUIRED_GPU_MEMORY`を設定します。GPUをすべて使うには`-ngl all` |
-    | `nvidia-gb10`  | GPU (Spark)       | 上と同じですが、メモリはPodが管理します                            |
+    | `nvidia`       | GPU (CUDA)        | `LLAMACPP_REQUIRED_GPU_MEMORY` を設定; フル GPU には `-ngl all`     |
+    | `nvidia-gb10`  | GPU (Spark)       | 上記と同様だがメモリはポッドが管理                                    |
 
-    **モデルの保存先**
-    モデルファイルはすべて、`appCommon/huggingface`の共有フォルダに保存され、`/cache/hf/hub`としてマウントされます。同種のアプリはこの場所をモデルに使います。
+    **モデルストレージ**
+    すべてのモデルファイルは共有フォルダ `appCommon/huggingface` に保存され、`/cache/hf/hub` にマウントされます。類似アプリもモデルにこの場所を使います。
 
-    **リソースの目安**
-    - CPU、RAM、GPUはChartに基づいて自動設定されます。ディスク設定は固定です。
-    - GPUを使うには、`ENGINE_ARGS`に`-ngl all`を設定します。GPUへすべてオフロードするには`-ngl all`を使います。
+    **リソースのヒント**
+    - CPU、RAM、GPU はチャートに基づき自動設定; ディスク設定は固定。
+    - GPU を使うには `ENGINE_ARGS` に `-ngl all` を設定。フル GPU オフロードには `-ngl all`。
