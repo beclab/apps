@@ -1,4 +1,4 @@
-﻿apiVersion: apps/v1
+apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: jackett
@@ -18,37 +18,19 @@ spec:
         io.kompose.service: jackett
     spec:
       initContainers:
-        - name: migrate-appcache-to-appdata
-          image: "docker.io/beclab/busybox:1.37"
-          imagePullPolicy: IfNotPresent
-          command: ["sh", "-c"]
+        - name: prepare-storage
+          image: docker.io/library/python:3.12-alpine
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["python", "-I", "-c"]
           args:
             - |
-              set -e
-              SOURCE=/old-data
-              DEST=/new-data
-              MARKER="${DEST}/.migration_from_appcache_done"
-
-              if [ -f "$MARKER" ]; then
-                echo "[migrate] marker present, skip."
-                exit 0
-              fi
-
-              if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-                echo "[migrate] appData already has data, skip."
-                echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                exit 0
-              fi
-
-              if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-                echo "[migrate] copying appCache -> appData..."
-                cp -a "$SOURCE"/. "$DEST"/
-                echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                echo "[migrate] done; legacy appCache left intact for rollback."
-              else
-                echo "[migrate] no legacy data, fresh install."
-                echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              fi
+              {{- include "jackett.prepareStorage" . | nindent 14 }}
           volumeMounts:
             - name: jackett-data-legacy
               mountPath: /old-data
@@ -56,7 +38,9 @@ spec:
             - name: jackett-data
               mountPath: /new-data
       containers:
-        - name: jackett
+        - securityContext:
+            runAsNonRoot: true
+          name: jackett
           image: docker.io/linuxserver/jackett:0.24.2166
           env:
             - name: PUID
