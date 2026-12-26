@@ -23,38 +23,25 @@ spec:
         io.kompose.service: answer
     spec:
       initContainers:
-        - name: migrate-appcache-to-appdata
-          image: "docker.io/beclab/busybox:1.37"
+        - name: migrate-data
+          image: docker.io/library/python:3.12-alpine
           imagePullPolicy: IfNotPresent
-          command: ["sh", "-c"]
-          args:
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - python
+            - -I
+            - -c
             - |
-              set -e
-              SOURCE=/old-data
-              DEST=/new-data
-              MARKER="${DEST}/.migration_from_appcache_done"
-
-              if [ -f "$MARKER" ]; then
-                echo "[migrate] marker present, skip."
-                exit 0
-              fi
-
-              # Destination already has content (ignore our marker name if present).
-              if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-                echo "[migrate] appData already has data, skip."
-                echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                exit 0
-              fi
-
-              if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-                echo "[migrate] copying appCache -> appData..."
-                cp -a "$SOURCE"/. "$DEST"/
-                echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                echo "[migrate] done; legacy appCache left intact for rollback."
-              else
-                echo "[migrate] no legacy data, fresh install."
-                echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              fi
+{{ .Files.Get "files/migrate.py" | indent 14 }}
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 1, memory: 256Mi}
           volumeMounts:
             - name: answer-data-legacy
               mountPath: /old-data
@@ -63,6 +50,13 @@ spec:
               mountPath: /new-data
       containers:
         - name: answer
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/apache/answer:2.0.3"
           env:
             - name: INSTALL_PORT
