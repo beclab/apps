@@ -1,6 +1,5 @@
-{{- /* OpenedAI Speech engine. Models are fetched lazily by the upstream image
-       entrypoint (Piper + Coqui XTTS) into appData/voices; no install-time
-       downloader Job or llm-init. */ -}}
+{{- /* OpenedAI Speech engine. Validate the default Piper models and XTTS samples at startup.
+       The first HD request fetches the XTTS weights into appData/voices. */ -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -9,8 +8,6 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     app: openedaispeechv3
-  annotations:
-    applications.app.bytetrade.io/gpu-inject: "true"
 spec:
   replicas: {{ .Values.workloads.openedaispeechv3.replicaCount }}
   selector:
@@ -25,21 +22,15 @@ spec:
         io.kompose.network/chrome-default: "true"
     spec:
       initContainers:
-        - name: init-chmod-data
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          command:
-            - sh
-            - "-c"
-            - |
-              mkdir -p /app-data-root/voices /app-data-root/config
-              chown -R 1000:1000 /app-data-root
-          volumeMounts:
-            - name: app-data-root
-              mountPath: /app-data-root
-          securityContext:
-            runAsUser: 0
         # Empty appData/config hides image defaults; seed *.default.yaml once.
         - name: seed-config
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: docker.io/beclab/aboveos-matatonic-openedai-speech:0.18.2
           imagePullPolicy: IfNotPresent
           command:
@@ -47,7 +38,25 @@ spec:
             - "-c"
             - |
               set -e
-              for f in /app/config/*.default.yaml; do
+              # Older images wrote these editable configuration files as root.
+              # Replace a readable, unwritable regular file inside the prepared
+              # directory. The original stays in place until the rename.
+              for dest in /seed-config/*.yaml; do
+                [ -f "$dest" ] && [ ! -L "$dest" ] && [ ! -w "$dest" ] || continue
+                if [ "$(stat -c %u "$dest")" = "$(id -u)" ]; then
+                  chmod u+rw "$dest"
+                  continue
+                fi
+                tmp=$(mktemp /seed-config/.migrate-XXXXXX)
+                trap 'rm -f "$tmp"' EXIT
+                cat "$dest" > "$tmp"
+                chmod --reference="$dest" "$tmp"
+                chmod u+rw "$tmp"
+                cmp -s "$dest" "$tmp"
+                mv -f "$tmp" "$dest"
+                trap - EXIT
+              done
+              for f in /app/*.default.yaml; do
                 [ -f "$f" ] || continue
                 base=$(basename "$f" .default.yaml)
                 dest="/seed-config/${base}.yaml"
@@ -59,11 +68,43 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /seed-config
+            # Prepare the known legacy cache directories without changing
+            # ownership of the model files or walking the whole volume.
+            - name: voices
+              mountPath: /prepare-voices
+            - name: voices
+              mountPath: /prepare-tts
+              subPath: tts
+            - name: voices
+              mountPath: /prepare-xtts
+              subPath: tts/tts_models--multilingual--multi-dataset--xtts
+            - name: voices
+              mountPath: /prepare-hub
+              subPath: hub
       containers:
         - name: openedaispeechv3
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: docker.io/beclab/aboveos-matatonic-openedai-speech:0.18.2
           imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              python3 -I - <<'PY'
+{{ .Files.Get "files/prepare_voices.py" | indent 14 }}
+              PY
+              exec python3 speech.py
           env:
+            # The bundled CUDA runtime does not support all Olares GPUs.
+            - name: CUDA_VISIBLE_DEVICES
+              value: "-1"
+            - name: XDG_CACHE_HOME
+              value: /tmp/.cache
+            - name: NUMBA_CACHE_DIR
+              value: /tmp/numba
             - name: PGID
               value: "1000"
             - name: PUID
@@ -76,23 +117,28 @@ spec:
               value: voices
             - name: COQUI_TOS_AGREED
               value: "1"
+          # The first HD request downloads XTTS synchronously. Check the
+          # local listener without waiting for the busy HTTP worker or mesh.
           livenessProbe:
+            exec:
+              command:
+                - python3
+                - -I
+                - -c
+                - 'import socket; socket.create_connection(("127.0.0.1", 8000), 5).close()'
+            timeoutSeconds: 10
+            periodSeconds: 30
+            failureThreshold: 5
+          # A mesh proxy can accept TCP connections during downloads.
+          # Only a response from the speech API should enable liveness.
+          startupProbe:
             httpGet:
               path: /
-              port: 8000
-              scheme: HTTP
-            initialDelaySeconds: 30
-            timeoutSeconds: 60
-            periodSeconds: 60
-            successThreshold: 1
-            failureThreshold: 10
-          startupProbe:
-            tcpSocket:
               port: 8000
             timeoutSeconds: 5
             periodSeconds: 10
             successThreshold: 1
-            # Port 8000 opens only after startup.sh finishes (~2GB model fetch).
+            # Allow time to fetch missing Piper voices and reference samples.
             failureThreshold: 360
           ports:
             - containerPort: 8000
@@ -116,10 +162,6 @@ spec:
         - name: config
           hostPath:
             path: "{{ .Values.userspace.appData }}/config"
-            type: DirectoryOrCreate
-        - name: app-data-root
-          hostPath:
-            path: "{{ .Values.userspace.appData }}"
             type: DirectoryOrCreate
 
 ---
