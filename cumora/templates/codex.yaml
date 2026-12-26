@@ -1,0 +1,57 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cumora-codex
+  namespace: "{{ .Release.Namespace }}"
+data:
+  nginx.conf: |
+    pid /tmp/nginx.pid;
+    error_log /dev/stderr warn;
+    events { worker_connections 512; }
+    http {
+      access_log off;
+      client_body_temp_path /tmp/body;
+      proxy_temp_path /tmp/proxy;
+      fastcgi_temp_path /tmp/fastcgi;
+      uwsgi_temp_path /tmp/uwsgi;
+      scgi_temp_path /tmp/scgi;
+
+      # Only the paired-computer protocol belongs on the internal entrance.
+      # Match the raw request path so the proxy and Cumora see the same route.
+      map $request_uri $allow_device {
+        default 0;
+        ~^/api/computers/(pair|heartbeat)(\?|$) 1;
+        ~^/api/computers/me/(agents|engines|network-mode|unsandboxed-mode|control-stream)(\?|$) 1;
+        ~^/api/computers/me/(engine-updates/[\w-]+|github-auth/[\w-]+(/claim)?)(\?|$) 1;
+        ~^/api/agents/[\w-]+/runtime-token(\?|$) 1;
+        ~^/runtime/[\w-]+(/[\w-]+)*(\?|$) 1;
+      }
+      server {
+        listen 5182;
+        client_max_body_size 32m;
+        location / {
+          if ($allow_device = 0) { return 404; }
+          limit_except GET POST { deny all; }
+          proxy_pass http://127.0.0.1:5181;
+          proxy_http_version 1.1;
+          proxy_set_header Connection "";
+          proxy_set_header Cookie "";
+          proxy_set_header X-Session-Token "";
+          proxy_buffering off;
+          proxy_read_timeout 1h;
+        }
+      }
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cumora-codex
+  namespace: "{{ .Release.Namespace }}"
+spec:
+  selector:
+    app: cumora
+  ports:
+    - name: codex
+      port: 5182
+      targetPort: codex
