@@ -1,4 +1,4 @@
-﻿apiVersion: apps/v1
+apiVersion: apps/v1
 kind: Deployment
 metadata:
   labels:
@@ -18,11 +18,53 @@ spec:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: langbot
     spec:
+      enableServiceLinks: false
+      initContainers:
+        # Data written by the root-run 1.0.13 and earlier stays root-owned. Without
+        # root, each such file is replaced by a copy owned by the app user; a
+        # root-owned directory is replaced by a copy and the original, which
+        # cannot be emptied, is kept beside it as *.root-owned-backup.
+        - name: migrate-ownership
+          image: rockchin/langbot:v4.10.10
+          command:
+            - python
+            - -c
+            - |
+{{ .Files.Get "files/migrate_ownership.py" | indent 14 }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: app-data
+              mountPath: /app/data
+            - name: app-plugins
+              mountPath: /app/plugins
       containers:
-        - image: docker.io/beclab/rockchin-langbot:v3.4.13
+        - image: rockchin/langbot:v4.10.10
+          imagePullPolicy: IfNotPresent
           name: langbot
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           ports:
-            - containerPort: 5300
+            - name: http
+              containerPort: 5300
           env:
             - name: PGID
               value: "1000"
@@ -32,6 +74,20 @@ spec:
               value: Asia/Shanghai
             - name: DISPLAY
               value: ':0'
+            - name: HOME
+              value: /app/data
+            - name: UV_CACHE_DIR
+              value: /app/data/.cache/uv
+            - name: XDG_CACHE_HOME
+              value: /app/data/.cache
+            - name: TMPDIR
+              value: /app/temp
+            # The image ships /.dockerenv, so LangBot never starts its own
+            # stdio runtime and must be pointed at the plugin-runtime sidecar.
+            - name: PLUGIN__RUNTIME_WS_URL
+              value: ws://127.0.0.1:5400/control/ws
+            - name: BOX__ENABLED
+              value: "false"
           resources:
             requests:
               cpu: 200m
@@ -39,12 +95,79 @@ spec:
             limits:
               cpu: 1000m
               memory: 1Gi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 40
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 12
           volumeMounts:
             - name: app-plugins
               mountPath: /app/plugins
             - name: app-data
               mountPath: /app/data
+            - name: app-temp
+              mountPath: /app/temp
+        - image: rockchin/langbot:v4.10.10
+          imagePullPolicy: IfNotPresent
+          name: plugin-runtime
+          command:
+            - uv
+            - run
+            - --no-sync
+            - -m
+            - langbot_plugin.cli.__init__
+            - rt
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: TZ
+              value: Asia/Shanghai
+            - name: HOME
+              value: /app/data
+            - name: UV_CACHE_DIR
+              value: /app/data/.cache/uv
+            - name: XDG_CACHE_HOME
+              value: /app/data/.cache
+            - name: TMPDIR
+              value: /app/temp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 1000m
+              memory: 1Gi
+          livenessProbe:
+            tcpSocket:
+              port: 5400
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 6
+          volumeMounts:
+            - name: app-data
+              mountPath: /app/data
+            - name: app-temp
+              mountPath: /app/temp
       volumes:
+        - name: app-temp
+          emptyDir: {}
         - name: app-data
           hostPath:
             type: DirectoryOrCreate
