@@ -1,13 +1,18 @@
 metadata:
-  title: vLLM エンジンベース
-  description: "インストール時に環境変数を設定し、vLLM で使用する Hugging Face の Safetensors 形式のモデルを選択します。"
+  title: vLLM Engine Base
+  description: "汎用 vLLM エンジンベース。インストール時に env で任意の HuggingFace Safetensors モデルを選択. llm-init と推論エンジンは Common を介して実行状態を共有し、異なるノードで動作できます。"
 spec:
   upgradeDescription: |
-    vLLM を v0.34.0 から v0.35.0 に更新します。NVIDIA イメージは CUDA 13.2.1 と Python 3.14 を使用します。Inkling 2 Mini と MiniCPM5-15B-A2.5B に対応し、A100 と H100 GPU でも DeepSeek-V4.1 を利用できるようになりました。
+    **1.2.49**
 
-    更新前に Python 3.12 用の独自バイナリ拡張を Python 3.14 用に再ビルドしてください。`ENGINE_ARGS` に `--mamba-cache-mode`、`--disable-cascade-attn`、`--log-config-file` があれば削除してください。Mamba1 系モデルと DBRX はサポート対象から外れました。 [リリースノート](https://github.com/vllm-project/vllm/releases/tag/v0.35.0)
+    - Olares 1.12.7 以降が必要です。新しいインスタンスでは、NVIDIA に加えて AMD と Intel のディスクリート GPU も選べます。
+    - テンプレートを更新しても、既存のインスタンスのバージョンと設定は変わりません。新しいインスタンスはモデルファイルを共有し、設定はインスタンスごとに Common に保存します。従来の Cache ディレクトリから設定は自動で引き継がれません。
+    - 推論エンジンとモデルコンソールは root 権限なしで動作します。ダウンロード済みのモデルは Hugging Face Hub に接続せずにローカルから読み込みます。再起動後もコンパイルキャッシュを再利用できます。
 
-    モデルコンソール（llm-init）を v1.3.1 から v1.7.29 に更新します。アップグレード時に既存のコンソール設定と実行状態を `appCommon/llm-init-run/<release>` にコピーします。ダウンロード済みのモデルは引き続き `appCommon/huggingface` に保存されます。
+    **1.2.35**
+
+    - NVIDIA 向けの vLLM 0.35.0 で Inkling 2 Mini と MiniCPM5-15B-A2.5B に対応しました。A100 と H100 でも DeepSeek-V4.1 を実行できます。
+    - 以前の NVIDIA 環境の設定を使う場合は、`ENGINE_ARGS` から `--mamba-cache-mode`、`--disable-cascade-attn`、`--log-config-file` を削除してください。Python 3.12 用にビルドした独自のバイナリ拡張は、Python 3.14 用に再ビルドしてください。vLLM 0.35.0 では Mamba1 と DBRX は利用できません。
 
   fullDescription: |
     **重要なお知らせ**
@@ -16,24 +21,25 @@ spec:
     **環境変数セットアップガイド**
     - `MODEL_SOURCE`: `hf://<repo>`。モデルをダウンロードする HuggingFace ソース。例: `hf://Qwen/Qwen3.5-2B`。`.safetensors` 重みファイルを含むリポジトリを使用。必要に応じて `--include <file>` または `--revision <sha>` を付与。
     - `MODEL_NAME`: `owner/repo`。モデル名 — `MODEL_SOURCE` の `hf://` 以降の文字列。例: `Qwen/Qwen3.5-2B`。OpenAI エイリアスおよび vLLM `--model` としても使用。
-    - `MODEL_MODE`: 対話モデルには `chat`、埋め込みモデルには `embedding` を選択します。
+    - `MODEL_MODE`: `chat` または `embedding`。会話モデルは `chat`；embedding の場合チャートが自動で `--task embed` を追加。
     - `MODEL_SUPPORTS`: モデル能力オプション（Vision / Tools / Thinking / None）。モデルが対応するものを選択。
-    - `ENGINE_ARGS`: `--max-model-len 65536 --gpu-memory-utilization 0.9 --tensor-parallel-size 1 --max-num-batched-tokens 8192 --enable-prefix-caching --kv-cache-dtype fp8`。追加の vLLM CLI フラグ。複数の `--key value` はスペース区切り。https://docs.vllm.ai/en/v0.17.0/configuration/engine_args/
+    - `ENGINE_ARGS`: `--max-model-len 65536 --gpu-memory-utilization 0.9 --tensor-parallel-size 1 --max-num-batched-tokens 8192 --enable-prefix-caching --kv-cache-dtype fp8`。追加の vLLM CLI フラグ。複数の `--key value` はスペース区切り。`amd-gpu`（RDNA4 / R9700）では `--attention-backend ROCM_ATTN` を優先し、`--tensor-parallel-size 1` を維持します。`--kv-cache-dtype fp8` はデフォルトで使用しないでください。参照： https://docs.vllm.ai/en/v0.17.0/configuration/engine_args/.
     - `LOG_LEVEL`: `debug`、`info`、`warn`、または `error`。llm-init コンテナのログレベル。
-    - `VLLM_REQUIRED_GPU_MEMORY`: `8Gi`、`8192`、または `8192Mi`。必要なモデルメモリ。`nvidia` では `nvidia.com/gpumem` を設定；`nvidia-gb10` では gpu-inject 用に Pod メモリを設定します。
+    - `VLLM_REQUIRED_GPU_MEMORY`: `8Gi`、`8192`、または `8192Mi`。必要なモデルメモリ。`nvidia` では `nvidia.com/gpumem` を設定；`nvidia-gb10` では gpu-inject 用に Pod メモリをサイズ調整；`amd-gpu` と `intel-gpu` では Pod アノテーション `gpu.bytetrade.io/required-gpu-memory` でディスクリート VRAM クォータを宣言。
 
     **動作の仕組み**
-    まず `llm-init` がモデルをダウンロードして準備し、準備ができたら vLLM がサービングを開始します。両者は別 Deployment で動作しますが、App Common ストレージ経由で HF キャッシュと実行状態を共有します。
+    まず `llm-init` がモデルをダウンロードして準備し、準備が整うと vLLM がモデルの提供を開始します。両コンテナは同一 Pod で動作し、モデルディレクトリと readiness センチネルを共有します。
 
     **スタック**
     - **vLLM**（ポート 8000）: モデルを実行し API リクエストを提供
     - **llm-init**（ポート 8090）: モデルをダウンロードし進捗を表示し、vLLM へプロキシする OpenAI API を提供
 
     **アクセラレータモード**
-    | モード | デバイス | 詳細 |
+    | Mode           | Device            | Details                                                              |
     |----------------|-------------------|----------------------------------------------------------------------|
     | `nvidia`       | GPU (CUDA)        | `VLLM_REQUIRED_GPU_MEMORY` を設定；ENGINE_ARGS で `--gpu-memory-utilization` を調整 |
     | `nvidia-gb10`  | GPU (Spark)       | `nvidia` と同様；`--gpu-memory-utilization` は ENGINE_ARGS から（自動リマップなし） |
+    | `amd-gpu`      | GPU (ROCm)        | AMD ディスクリート GPU（例：Radeon AI PRO R9700 / gfx1201）。イメージ `vllm/vllm-openai-rocm:v0.28.0`。`--attention-backend ROCM_ATTN` と `--tensor-parallel-size 1` を使用。|
 
     **モデルストレージ**
     すべてのモデルファイルは `appCommon/huggingface` の共有フォルダに保存され、`/cache/hf/hub` としてマウントされます。同様のアプリはすべてこの場所をモデルに使います。
