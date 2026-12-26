@@ -49,58 +49,30 @@ spec:
     spec:
       initContainers:
         - name: migrate-appcache-to-appdata
-          image: "docker.io/beclab/busybox:1.37"
+          image: "docker.io/library/python:3.12-alpine"
           imagePullPolicy: IfNotPresent
-          command: ["sh", "-c"]
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["python", "-I", "-c"]
           args:
             - |
-              set -e
-              SOURCE=/old-data
-              DEST=/new-data
-              MARKER="${DEST}/.migration_from_appcache_done"
-
-              if [ -f "$MARKER" ]; then
-                echo "[migrate] marker present, skip."
-                exit 0
-              fi
-
-              if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-                echo "[migrate] appData already has data, skip."
-                echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                exit 0
-              fi
-
-              if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-                echo "[migrate] copying appCache -> appData..."
-                cp -a "$SOURCE"/. "$DEST"/
-                echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                echo "[migrate] done; legacy appCache left intact for rollback."
-              else
-                echo "[migrate] no legacy data, fresh install."
-                echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              fi
+              {{- include "fireflyiii.migrateStorage" . | nindent 14 }}
           volumeMounts:
             - name: fireflyiii-data-legacy
               mountPath: /old-data
               readOnly: true
             - name: fireflyiii-data
               mountPath: /new-data
-        - name: init-permissions
-          image: "docker.io/beclab/busybox:1.37"
-          imagePullPolicy: IfNotPresent
-          securityContext:
-            runAsUser: 0
-          command: ["sh", "-c"]
-          args:
-            - |
-              set -e
-              mkdir -p /data/upload
-              chown 33:33 /data/upload
-          volumeMounts:
-            - name: fireflyiii-data
-              mountPath: /data
       containers:
         - name: fireflyiii
+          securityContext:
+            runAsUser: 33
+            runAsGroup: 1000
           image: docker.io/fireflyiii/core:version-6.7.9
           envFrom:
             - configMapRef:
@@ -252,6 +224,13 @@ spec:
     spec:
       containers:
         - name: cron
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: docker.io/library/nginx:1.30.8-alpine3.24
           resources:
             requests:
@@ -272,7 +251,6 @@ spec:
                 TZ=UTC
               fi
               export TZ
-              mkdir -p /tmp/firefly-crontabs
               cat > /tmp/firefly-cron-request <<'REQUEST'
               status=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 120 \
                 "http://fireflyiii:{{ .Values.port | default 3000 }}/api/v1/cron/$STATIC_CRON_TOKEN")
@@ -282,10 +260,20 @@ spec:
                 *) echo "Firefly III cron request failed (curl=$result, HTTP=$status)" >&2; exit 1 ;;
               esac
               REQUEST
-              cat > /tmp/firefly-crontabs/root <<'CRONTAB'
-              0 3 * * * sh /tmp/firefly-cron-request >>/proc/1/fd/2 2>&1
-              CRONTAB
-              exec crond -f -L /dev/stderr -c /tmp/firefly-crontabs
+              # BusyBox crond switches to the crontab owner. Run the daily
+              # request directly as the container user instead.
+              trap 'exit 0' TERM INT
+              last_day=""
+              while :; do
+                now=$(date +%F-%H%M)
+                day=${now%-*}
+                if [ "${now##*-}" = 0300 ] && [ "$day" != "$last_day" ]; then
+                  last_day=$day
+                  sh /tmp/firefly-cron-request || :
+                fi
+                sleep 20 &
+                wait $!
+              done
           env:
             - name: TZ
               value: {{ (default dict .Values.olaresEnv).APP_TIMEZONE | default "UTC" | quote }}
