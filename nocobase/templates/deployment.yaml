@@ -1,4 +1,4 @@
-﻿apiVersion: apps/v1
+apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: nocobase
@@ -20,28 +20,170 @@ spec:
     spec:
       enableServiceLinks: false
       initContainers:
-        - name: init-permissions
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          imagePullPolicy: IfNotPresent
-          securityContext:
-            runAsUser: 0
-          command:
-            - sh
-            - -c
-            - |
-              set -e
-              mkdir -p /app/nocobase/storage && chown 1000:1000 /app/nocobase/storage
-          volumeMounts:
-            - name: app-data-storage
-              mountPath: /app/nocobase/storage
+      - name: prepare-postgres-tools
+        image: docker.io/beclab/postgres:17.5-alpine
+        command: [sh, -ec]
+        args:
+        - |
+          # Run the Alpine clients with their matching loader, independent of the app libc.
+          mkdir -p /tools/lib
+          cp -L /lib/ld-musl-*.so.1 /tools/loader
+          for tool in pg_dump pg_restore psql; do
+            binary=$(command -v "$tool")
+            cp "$binary" "/tools/$tool.bin"
+            ldd "$binary" > /tools/deps
+            awk '$2 == "=>" && index($3, "/") == 1 {print $3}' /tools/deps > /tools/paths
+            test -s /tools/paths
+            while read -r lib; do
+              cp -L "$lib" /tools/lib/
+            done < /tools/paths
+            printf '#!/bin/sh\nexec /tools/loader --library-path /tools/lib /tools/%s.bin "$@"\n' "$tool" > "/tools/$tool"
+            chmod 0755 "/tools/$tool"
+            "/tools/$tool" --version
+          done
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: postgres-tools
+          mountPath: /tools
+      - name: prepare-runtime-config
+        image: nocobase/nocobase:2.2.7
+        command: [sh, -ec]
+        args:
+        - |
+          if [ -f /app/nocobase/tsconfig.paths.json ]; then
+            cp /app/nocobase/tsconfig.paths.json /runtime/tsconfig.paths.json
+          else
+            printf '{}\n' > /runtime/tsconfig.paths.json
+          fi
+          cp -R /etc/nginx/conf.d/. /runtime-nginx/
+          # NocoBase creates plugin links in node_modules, including new npm scopes.
+          cp -R /app/nocobase/node_modules/. /runtime-modules/
+          node - <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const root = '/runtime-storage';
+          const src = path.join(root, 'storage');
+          const vault = path.join(root, '.nocobase-uid1000-v1');
+          const old = path.join(vault, 'original');
+          const stage = path.join(vault, 'copy');
+          const ready = path.join(vault, 'ready');
+          const pending = path.join(vault, 'pending');
+          let needsCopy = false, linkedEntry;
+          function stat(file) {
+            try { return fs.lstatSync(file); }
+            catch (err) { if (err.code !== 'ENOENT') throw err; }
+          }
+          function ensurePrivate(dir) {
+            if (!stat(dir)) fs.mkdirSync(dir, { mode: 0o700 });
+            const s = stat(dir);
+            if (!s.isDirectory() || s.uid !== process.getuid() || (s.mode & 0o077))
+              throw Error('Unexpected migration directory: ' + dir);
+          }
+          function measure(file) {
+            const s = fs.lstatSync(file);
+            // Do not follow links or reject them on a no-copy startup.
+            if (s.isSymbolicLink()) { linkedEntry = file; return 0; }
+            if (s.uid !== process.getuid()) needsCopy = true;
+            if (s.isFile()) return Math.max(s.size, 4096);
+            if (!s.isDirectory()) throw Error('Unsupported legacy entry: ' + file);
+            return fs.readdirSync(file).reduce((total, name) => total + measure(path.join(file, name)), 4096);
+          }
+          function copy(src, dst) {
+            const s = fs.lstatSync(src);
+            if (s.isDirectory()) {
+              fs.mkdirSync(dst, { mode: 0o700 });
+              for (const name of fs.readdirSync(src)) copy(path.join(src, name), path.join(dst, name));
+              fs.chmodSync(dst, (s.mode & 0o777) | 0o700);
+            } else if (s.isFile()) {
+              fs.copyFileSync(src, dst, fs.constants.COPYFILE_EXCL);
+              if (s.size !== fs.statSync(dst).size || require('child_process').spawnSync('cmp', ['-s', src, dst]).status !== 0) throw Error('Incomplete copy: ' + src);
+              fs.chmodSync(dst, (s.mode & 0o777) | 0o600);
+            } else throw Error('Unsupported legacy entry: ' + src);
+            fs.utimesSync(dst, s.atime, s.mtime);
+          }
+          ensurePrivate(vault);
+          // Recheck ownership on every boot, including after an older image wrote new files.
+          for (const dir of [src, pending, ready, stage]) {
+            if (stat(dir) && !stat(dir).isDirectory()) throw Error('Unexpected path: ' + dir);
+          }
+          function archive() {
+            const dest = stat(old) ? old + '-' + require('node:crypto').randomUUID() : old;
+            fs.renameSync(pending, dest);
+          }
+          // The two renames below are on the same volume. On restart a static subPath
+          // may have recreated an empty storage directory between them.
+          if (stat(pending)) {
+            if (stat(ready)) {
+              if (stat(src)) fs.rmdirSync(src); // stop on conflicting files
+              fs.renameSync(pending, src);
+            } else {
+              if (!stat(src) || !fs.readdirSync(src).length)
+                throw Error('Check the original data in ' + pending);
+              archive();
+            }
+          }
+          if (!stat(src)) fs.mkdirSync(src, { mode: 0o750 });
+          if (stat(ready) && !fs.readdirSync(src).length && fs.readdirSync(ready).length)
+            throw Error('Source missing. Check the preserved copy in ' + ready);
+          // Never publish staging from an earlier attempt over a changed source.
+          for (const dir of [stage, ready]) {
+            if (stat(dir)) fs.rmSync(dir, { recursive: true });
+          }
+          const bytes = measure(src);
+          if (needsCopy) {
+            if (linkedEntry) throw Error('Check symlink before copying storage: ' + linkedEntry);
+            const { bavail, bsize } = fs.statfsSync(root);
+            if (bavail * bsize < bytes * 1.1 + 67108864)
+              throw Error('Insufficient space for a verified storage copy');
+            try { copy(src, stage); }
+            catch (err) { fs.rmSync(stage, {recursive: true, force: true}); throw err; }
+            fs.renameSync(stage, ready);
+            fs.renameSync(src, pending);
+            fs.renameSync(ready, src);
+            archive();
+          }
+          NODE
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: runtime-config
+          mountPath: /runtime
+        - name: nginx-config
+          mountPath: /runtime-nginx
+        - name: runtime-modules
+          mountPath: /runtime-modules
+        - name: app-data-storage
+          mountPath: /runtime-storage
       containers:
       - name: nocobase
         image: nocobase/nocobase:2.2.7
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
         imagePullPolicy: IfNotPresent
         ports:
         - name: http
           containerPort: 80
         env:
+        - name: PG_DUMP_PATH
+          value: /tools/pg_dump
+        - name: PG_RESTORE_PATH
+          value: /tools/pg_restore
+        - name: PSQL_PATH
+          value: /tools/psql
         - name: TZ
           value: Etc/UTC
         - name: APP_KEY
@@ -73,8 +215,25 @@ spec:
             cpu: 200m
             memory: 256Mi
         volumeMounts:
+        - name: runtime-config
+          mountPath: /app/nocobase/tsconfig.paths.json
+          subPath: tsconfig.paths.json
+        - name: runtime-modules
+          mountPath: /app/nocobase/node_modules
+        - name: postgres-tools
+          mountPath: /tools
+          readOnly: true
+        - name: nginx-config
+          mountPath: /etc/nginx/conf.d
+        - name: nginx-cache
+          mountPath: /var/cache/nginx
+        - name: nginx-logs
+          mountPath: /var/log/nginx
+        - name: nginx-run
+          mountPath: /var/run
         - name: app-data-storage
           mountPath: /app/nocobase/storage
+          subPath: storage
         startupProbe:
           httpGet:
             path: /
@@ -101,18 +260,24 @@ spec:
           failureThreshold: 6
       restartPolicy: Always
       volumes:
+      - name: runtime-modules
+        emptyDir: {}
+      - name: postgres-tools
+        emptyDir: {}
+      - name: runtime-config
+        emptyDir: {}
+      - name: nginx-config
+        emptyDir: {}
+      - name: nginx-cache
+        emptyDir: {}
+      - name: nginx-logs
+        emptyDir: {}
+      - name: nginx-run
+        emptyDir: {}
       - name: app-data-storage
         hostPath:
           type: DirectoryOrCreate
-          {{- if .Values.sysVersion }}
-            {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-          path: '{{ .Values.userspace.appData }}/storage'
-            {{- else }}
-          path: '{{ .Values.userspace.appData }}/nocobase/storage'
-            {{- end }}
-          {{- else }}
-          path: '{{ .Values.userspace.appData }}/nocobase/storage'
-          {{- end }}
+          path: '{{ .Values.userspace.appData }}'
 
 ---
 apiVersion: v1
