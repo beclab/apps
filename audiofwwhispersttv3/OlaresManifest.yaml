@@ -7,7 +7,7 @@ metadata:
   description: A local speech recognition model for multilingual audio transcription
   appid: audiofwwhispersttv3
   title: Whisper Large V3 (FW)
-  version: '1.0.13'
+  version: '1.0.22'
   categories:
     - AI
     - models
@@ -37,6 +37,15 @@ workloadReplicas:
   audiofwwhispersttv3: 1
   llminit: 1
 spec:
+  runAsUser: true
+  upgradeDescription: |
+    **1.0.22**
+
+    Requires Olares 1.12.7 or later. Your settings and downloaded models are kept. The engine runs without root access and can reuse its Intel GPU cache after a restart.
+
+    On Intel GPUs, the first start may take longer and use extra disk space. If the old OpenVINO files are read-only, Whisper keeps them and builds a new copy from the downloaded model.
+
+    v1.0.21: Store runtime state in Common for cross-node operation. Prefer existing Common configuration; otherwise migrate local legacy Cache or initialize in Common. Retry shared helper reads during engine startup.
   onlyAdmin: true
   versionName: 'openai/whisper-large-v3'
   fullDescription: |
@@ -48,7 +57,7 @@ spec:
     - Add timestamps to transcription segments.
     - Make transcription available to compatible Olares applications.
 
-    A compatible NVIDIA GPU with at least `8Gi` of GPU memory is required.
+    Supports NVIDIA and Intel GPUs. Intel mode uses OpenVINO on amd64 only. Discrete GPUs require at least 8 GiB of VRAM.
 
   developer: OpenAI
   website: https://openai.com/
@@ -85,6 +94,24 @@ spec:
       limitedDisk: 80Gi
       limitedMemory: "12Gi"
       requiredMemory: "8448Mi"
+    # Intel iGPU: unified memory, same envelope as gb10. No GPU-memory field.
+    - mode: intel
+      limitedCpu: "5"
+      requiredCpu: "700m"
+      requiredDisk: 50Mi
+      limitedDisk: 80Gi
+      limitedMemory: "12Gi"
+      requiredMemory: "8448Mi"
+    # Intel Arc: discrete, same envelope as nvidia. Olares injects the GPU devices.
+    - mode: intel-gpu
+      limitedCpu: "5"
+      requiredCpu: "700m"
+      requiredDisk: 50Mi
+      limitedDisk: 80Gi
+      limitedMemory: "16Gi"
+      requiredMemory: "2304Mi"
+      requiredGPUMemory: "8Gi"
+      limitedGPUMemory: "8Gi"
 
   supportArch:
     - amd64
@@ -190,6 +217,7 @@ envs:
     type: string
     editable: true
     applyOnChange: true
+    description: "Engine image override. Left empty, nvidia and nvidia-gb10 use docker.io/beclab/audio-fasterwhisper:v1.1.24; intel and intel-gpu use docker.io/beclab/audio-whisper-ov:v1.1.24. Filling this REPLACES that choice for every mode."
   - envName: ENGINE_ARGS
     required: false
     type: string
@@ -197,8 +225,9 @@ envs:
     applyOnChange: true
     # No default: the built-in depends on whether the deployment was given a card.
     description: "Engine-native flags (llm-init ENGINE_ARGS), e.g. --compute-type int8 --beam-size 5.
-      Given no GPU and left empty, the chart adds --device cpu; anything here REPLACES that whole
-      list. Dropping it is harmless — --device defaults to auto, which resolves to CPU anyway."
+      Filling this REPLACES the whole list. Given no GPU on nvidia/nvidia-gb10 and left empty,
+      the chart adds --device cpu. intel and intel-gpu never get that — the engine fills
+      --device GPU and refuses CPU."
   - envName: HF_ENDPOINT
     required: false
     applyOnChange: true
