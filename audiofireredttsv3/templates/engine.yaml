@@ -1,4 +1,4 @@
-{{- /* FireRedTTS3-Instruct: official PyTorch in-process. One weight does voices + clone + design. */ -}}
+{{- /* FireRedTTS3-Instruct: NVIDIA uses the CUDA image; Intel uses OpenVINO. */ -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $modelName := $oe.MODEL_NAME | default "" -}}
 {{- $modelSource := $oe.MODEL_SOURCE | default "" -}}
@@ -11,13 +11,11 @@
 {{- end -}}
 {{- end -}}
 {{- $supportsRaw := join "," $supportsKeys -}}
-{{- $engineImage := $oe.ENGINE_IMAGE | default "docker.io/beclab/audio-firered:v1.1.12" -}}
 {{- $enginePort := int ($oe.ENGINE_PORT | default "8000") -}}
 {{- $cpuRequest := trim ($oe.CPU_REQUEST | default "500m") -}}
 {{- $memRequest := trim ($oe.MEMORY_REQUEST | default "4Gi") -}}
 {{- $cpuLimit := trim ($oe.CPU_LIMIT | default "6") -}}
 {{- $memLimit := trim ($oe.MEMORY_LIMIT | default "20Gi") -}}
-{{- /* GPU is required: Instruct is CUDA bf16. REQUIRED_GPU_MEMORY="0" would start and then fail. */ -}}
 {{- $gpuRaw := trim ($oe.REQUIRED_GPU_MEMORY | default "16Gi") -}}
 {{- $wantGpu := and (ne $gpuRaw "") (ne $gpuRaw "0") -}}
 {{- $gpuMiB := "" -}}
@@ -25,18 +23,26 @@
 {{- if not $gpuType -}}
 {{- if .Values.GPU -}}{{- $gpuType = .Values.GPU.Type | default "nvidia" -}}{{- else -}}{{- $gpuType = "nvidia" -}}{{- end -}}
 {{- end -}}
-{{- $unifiedMem := and $wantGpu (eq $gpuType "nvidia-gb10") -}}
+{{- $isIntel := or (eq $gpuType "intel") (eq $gpuType "intel-gpu") -}}
+{{- $unifiedMem := and $wantGpu (or (eq $gpuType "nvidia-gb10") (eq $gpuType "intel")) -}}
+{{- $engineImage := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-firered-ov:v1.1.40" "docker.io/beclab/audio-firered:v1.1.40" $isIntel) -}}
 {{- if $wantGpu -}}
 {{- $gpuMiB = include "llmbase.gpuMiB" $gpuRaw -}}
 {{- if $unifiedMem -}}
+{{- if eq $gpuType "nvidia-gb10" -}}
 {{- $memRequest = printf "%sMi" $gpuMiB -}}
 {{- $memLimit = printf "%sMi" $gpuMiB -}}
+{{- else if eq $gpuType "intel" -}}
+{{- /* Request 6Gi, not the 16Gi quota. OpenVINO weights share this cgroup; 32Gi + llm-init 4Gi = limitedMemory 36Gi. */ -}}
+{{- $memRequest = "6Gi" -}}
+{{- $memLimit = "32Gi" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- /* Engine-native flags in llm-init's one channel. Filling ENGINE_ARGS replaces the whole string. */ -}}
 {{- $engineArgs := trim ($oe.ENGINE_ARGS | default "") -}}
 {{- if eq $engineArgs "" -}}
-{{- $engineArgs = "--n-timesteps 10 --inference-cfg 2.0 --design-cfg 1.2 --speak-speed 1.0 --ref-min-seconds 3 --ref-max-seconds 30 --ref-max-mb 5 --design-min-chars 3 --design-max-chars 500" -}}
+{{- $engineArgs = include "firered.defaultArgs" . -}}
 {{- end -}}
 {{- $modelSan := regexReplaceAll "[^a-z0-9]+" (lower $modelName) "-" | trimAll "-" -}}
 {{- $cname := printf "audio-%s" $modelSan | trunc 63 | trimSuffix "-" -}}
@@ -53,7 +59,7 @@ metadata:
   annotations:
     audio.bytetrade.io/model: "{{ $modelName }}"
     audio.bytetrade.io/supports: "{{ $supportsRaw }}"
-{{- if $wantGpu }}
+{{- if or $isIntel $wantGpu }}
     applications.app.bytetrade.io/gpu-inject: "{{ $cname }}"
 {{- end }}
 spec:
@@ -70,6 +76,11 @@ spec:
         io.kompose.service: audio-engine
     spec:
       restartPolicy: Always
+{{- if eq $gpuType "intel-gpu" }}
+      # Some B70 hosts expose the render node with GID 993 or 994.
+      securityContext:
+        supplementalGroups: [993, 994]
+{{- end }}
       volumes:
         - name: hf-cache
           hostPath:
@@ -83,20 +94,134 @@ spec:
           hostPath:
             path: "{{ .Values.userspace.appData }}/voices"
             type: DirectoryOrCreate
+        - name: shared-voices
+          hostPath:
+            path: "{{ .Values.userspace.appCommon }}/tts/voices"
+            type: DirectoryOrCreate
         - name: run-state
           hostPath:
-            path: "{{ printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name }}"
+            path: "{{ printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name }}"
             type: DirectoryOrCreate
         - name: wrappers
           configMap:
             name: audio-wrappers
             defaultMode: 0555
+{{- if $isIntel }}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+{{- end }}
+      initContainers:
+        - name: init-permissions
+          image: docker.io/beclab/llm-init:v1.7.26
+          command:
+            - python3
+            - -I
+            - -S
+            - -c
+            - |
+              # Only a legacy owner can hand off private 0700 directories and 0600 files.
+              # Keep the lock inode, never read voice data or follow a link.
+              import fcntl, os, stat
+              from contextlib import contextmanager
+
+              @contextmanager
+              def entry(parent, name, directory=False, lock=False, card=False):
+                  flags = os.O_NOFOLLOW | os.O_NONBLOCK
+                  flags |= os.O_DIRECTORY if directory else 0
+                  flags |= (os.O_RDWR | os.O_CREAT) if lock else os.O_RDONLY
+                  if not lock:
+                      s = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                      if not (stat.S_ISDIR if directory else stat.S_ISREG)(s.st_mode):
+                          raise RuntimeError("Unexpected voice entry: " + name)
+                  fd = os.open(name, flags, 0o600, dir_fd=parent)
+                  try:
+                      s = os.fstat(fd)
+                      if not directory and (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1):
+                          raise RuntimeError("Unsafe voice entry: " + name)
+                      if lock:
+                          fcntl.flock(fd, fcntl.LOCK_EX)
+                      if card:
+                          try:
+                              meta = os.stat("meta.json", dir_fd=fd, follow_symlinks=False)
+                          except FileNotFoundError:
+                              yield None
+                              return
+                          if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                              raise RuntimeError("Unsafe voice metadata")
+                      if s.st_uid == 0:
+                          os.fchown(fd, 1000, 1000)
+                      yield fd
+                  finally:
+                      os.close(fd)
+
+              def repair(root, name, files, card=False):
+                  with entry(root, name, directory=True, card=card) as folder:
+                      if folder is not None:
+                          for item in files.intersection(os.listdir(folder)):
+                              with entry(folder, item):
+                                  pass
+
+              def voices(root):
+                  with entry(root, ".voices.lock", lock=True):
+                      for name in os.listdir(root):
+                          # A killed writer may leave staging files without a metadata card.
+                          staging = name.startswith(".voice-")
+                          if (name.startswith(".") and not staging) or name in ("history", "pending"):
+                              continue
+                          if stat.S_ISDIR(os.stat(name, dir_fd=root, follow_symlinks=False).st_mode):
+                              repair(root, name, {"meta.json", "prompt.wav", "prompt.txt"}, card=not staging)
+
+              for path in ("/data/voices", "/data/shared-voices"):
+                  with entry(None, path, directory=True) as root:
+                      voices(root)
+                      if path == "/data/voices":
+                          children = os.listdir(root)
+                          if "pending" in children:
+                              with entry(root, "pending", directory=True) as pending:
+                                  voices(pending)
+                          if "history" in children:
+                              with entry(root, "history", directory=True) as history:
+                                  for name in os.listdir(history):
+                                      if stat.S_ISDIR(os.stat(name, dir_fd=history, follow_symlinks=False).st_mode):
+                                          repair(history, name, {"item.json", "audio.bin"})
+                                      elif name == "chars.json":
+                                          with entry(history, name):
+                                              pass
+          volumeMounts:
+            - name: voices
+              mountPath: /data/voices
+            - name: shared-voices
+              mountPath: /data/shared-voices
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE"]
+            seccompProfile:
+              type: RuntimeDefault
       containers:
         - name: {{ $cname }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "{{ $engineImage }}"
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/firered.sh"]
           env:
+            # PyTorch uses getpass.getuser() even in images without a passwd entry for UID 1000.
+            - name: USER
+              value: olares
+            - name: HOME
+              value: /tmp
             - name: ENGINE_KIND
               value: audio
             - name: MODEL_NAME
@@ -111,6 +236,8 @@ spec:
               value: "{{ $oe.LOG_LEVEL | default "info" }}"
             - name: WRAPPER_COMMON
               value: /run/llm-init/wrappers/common.sh
+            - name: OLARES_GPU_MODE
+              value: "{{ $gpuType }}"
             - name: ENGINE_ARGS
               value: {{ $engineArgs | quote }}
 {{- if $wantGpu }}
@@ -152,23 +279,29 @@ spec:
               mountPath: /tmp
             - name: voices
               mountPath: /data/voices
+            - name: shared-voices
+              mountPath: /data/shared-voices
             - name: run-state
               mountPath: /run/llm-init
               readOnly: true
             - name: wrappers
               mountPath: /wrappers
               readOnly: true
+{{- if $isIntel }}
+            - name: dshm
+              mountPath: /dev/shm
+{{- end }}
           resources:
             requests:
               cpu: "{{ $cpuRequest }}"
               memory: "{{ $memRequest }}"
-{{- if and $wantGpu (not $unifiedMem) }}
+{{- if and $wantGpu (not $unifiedMem) (not $isIntel) }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
             limits:
               cpu: "{{ $cpuLimit }}"
               memory: "{{ $memLimit }}"
-{{- if and $wantGpu (not $unifiedMem) }}
+{{- if and $wantGpu (not $unifiedMem) (not $isIntel) }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
 ---

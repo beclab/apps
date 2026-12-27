@@ -7,7 +7,7 @@ metadata:
   description: A text-to-speech model with preset, cloned, and designed voices
   appid: audiofireredttsv3
   title: FireRedTTS3 Instruct
-  version: '1.0.10'
+  version: '1.0.17'
   categories:
     - AI
     - models
@@ -37,6 +37,15 @@ workloadReplicas:
   audiofireredttsv3: 1
   llminit: 1
 spec:
+  runAsUser: true
+  upgradeDescription: |
+    **1.0.17**
+
+    Requires Olares 1.12.7 or later. Your settings and downloaded models are kept. The engine runs without root access. A separate startup step fixes permissions on older private and shared voices without moving your recordings.
+
+    With default settings, existing private voices stay private and remain available after the update. New installations use the shared library. You can also save voice previews created before the update.
+
+    v1.0.15: Store runtime state in Common for cross-node operation. Prefer existing Common configuration; otherwise migrate local legacy Cache or initialize in Common. Retry shared helper reads during engine startup.
   onlyAdmin: true
   versionName: 'FireRedTeam/FireRedTTS3'
   fullDescription: |
@@ -48,8 +57,7 @@ spec:
     - Design and save a voice from a natural-language description.
     - Reuse cloned and designed voices on the same Olares installation.
 
-    A compatible NVIDIA GPU with at least `16Gi` of GPU memory is required.
-
+    Supports NVIDIA and Intel GPUs. Intel mode uses OpenVINO on amd64 only. Discrete GPUs require at least 16 GiB of VRAM.
 
   developer: Xiaohongshu
   website: https://fireredteam.github.io/demos/firered_tts_3/
@@ -69,8 +77,7 @@ spec:
       url: https://github.com/FireRedTeam/FireRedTTS3/blob/main/LICENSE
 
   accelerator:
-    # Sum rule: accelerator >= engine + llm-init (200m/256Mi req, 1/4Gi lim). On nvidia-gb10 the
-    # engine's memory request AND limit become the GPU quota (unified memory).
+    # Sum rule: accelerator >= engine + llm-init (200m/256Mi req, 1/4Gi lim). On nvidia-gb10 the engine's memory request AND limit become the GPU quota (unified memory).
     - mode: nvidia
       limitedCpu: "7"
       requiredCpu: "700m"
@@ -87,6 +94,23 @@ spec:
       limitedDisk: 200Gi
       limitedMemory: "20Gi"
       requiredMemory: "16640Mi"
+    # Intel iGPU: engine request 6Gi / limit 32Gi + llm-init 256Mi/4Gi.
+    - mode: intel
+      limitedCpu: "7"
+      requiredCpu: "700m"
+      requiredDisk: 50Mi
+      limitedDisk: 200Gi
+      limitedMemory: "36Gi"
+      requiredMemory: "6400Mi"
+    - mode: intel-gpu
+      limitedCpu: "7"
+      requiredCpu: "700m"
+      requiredDisk: 50Mi
+      limitedDisk: 200Gi
+      limitedMemory: "24Gi"
+      requiredMemory: "4352Mi"
+      requiredGPUMemory: "16Gi"
+      limitedGPUMemory: "16Gi"
 
   supportArch:
     - amd64
@@ -146,27 +170,6 @@ envs:
     - title: TTS design (build a voice from a written description)
       value: tts_design
     description: "One Instruct checkpoint covers all three. `tts` mounts list/speak; `tts_design` is advertised on the model card for `/v1/text-to-voice/*`; `tts_clone` mounts POST /v1/voices/add."
-  - envName: TTS_SPEED_MIN
-    required: true
-    type: string
-    editable: false
-    applyOnChange: false
-    default: "0.25"
-    description: "Minimum synthesis speed published in the model card."
-  - envName: TTS_SPEED_DEFAULT
-    required: true
-    type: string
-    editable: false
-    applyOnChange: false
-    default: "1.0"
-    description: "Normal synthesis speed published in the model card."
-  - envName: TTS_SPEED_MAX
-    required: true
-    type: string
-    editable: false
-    applyOnChange: false
-    default: "4.0"
-    description: "Maximum synthesis speed published in the model card."
   - envName: REQUIRED_GPU_MEMORY
     required: true
     type: string
@@ -198,6 +201,9 @@ envs:
     editable: false
     applyOnChange: false
     default: "20Gi"
+    description: "Engine container memory limit on CUDA and intel-gpu. nvidia-gb10
+      replaces it with the GPU quota. intel iGPU replaces it with 32Gi (OpenVINO
+      weights share the cgroup; 32Gi + llm-init 4Gi = that mode's limitedMemory 36Gi)."
   - envName: LOG_LEVEL
     required: false
     type: string
@@ -218,12 +224,14 @@ envs:
     type: string
     editable: true
     applyOnChange: true
+    description: "Engine image override. Left empty, nvidia and nvidia-gb10 use
+      the image selected for the compute mode. Filling this replaces that choice for every mode."
   - envName: ENGINE_ARGS
     required: false
     type: string
     editable: true
     applyOnChange: true
-    default: "--n-timesteps 10 --inference-cfg 2.0 --design-cfg 1.2 --speak-speed 1.0 --ref-min-seconds 3 --ref-max-seconds 30 --ref-max-mb 5 --design-min-chars 3 --design-max-chars 500"
+    default: "--n-timesteps 10 --inference-cfg 2.0 --design-cfg 1.2 --speak-speed 1.0 --ref-min-seconds 3 --ref-max-seconds 30 --ref-max-mb 5 --design-min-chars 3 --design-max-chars 500 --shared-voice-dir /data/shared-voices"
     description: "Engine-native flags (llm-init ENGINE_ARGS). Filling this replaces the whole
       string. --n-timesteps is the flow steps (official 10). --inference-cfg is clone CFG (official
       2.0). --design-cfg is voice-design CFG (official 1.2). --speak-speed is the tempo
