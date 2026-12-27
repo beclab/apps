@@ -1,0 +1,326 @@
+{{- /* Ming-3.0-tts-0.5B. NVIDIA uses the CUDA image. Intel uses the OpenVINO image. */ -}}
+{{- $oe := .Values.olaresEnv | default dict -}}
+{{- $modelName := $oe.MODEL_NAME | default "" -}}
+{{- $modelSource := $oe.MODEL_SOURCE | default "" -}}
+{{- /* MODEL_SUPPORTS: bare capability names; llm-init and the engine both take supports_* keys. */ -}}
+{{- $supportsKeys := list -}}
+{{- range $tok := splitList "," ($oe.MODEL_SUPPORTS | default "tts,tts_clone,tts_design") -}}
+{{- $tok = trim $tok -}}
+{{- if $tok -}}
+{{- $supportsKeys = append $supportsKeys (ternary $tok (printf "supports_%s" $tok) (hasPrefix "supports_" $tok)) -}}
+{{- end -}}
+{{- end -}}
+{{- $supportsRaw := join "," $supportsKeys -}}
+{{- $enginePort := int ($oe.ENGINE_PORT | default "8000") -}}
+{{- $cpuRequest := trim ($oe.CPU_REQUEST | default "500m") -}}
+{{- $memRequest := trim ($oe.MEMORY_REQUEST | default "2Gi") -}}
+{{- $cpuLimit := trim ($oe.CPU_LIMIT | default "4") -}}
+{{- $memLimit := trim ($oe.MEMORY_LIMIT | default "8Gi") -}}
+{{- $gpuRaw := trim ($oe.REQUIRED_GPU_MEMORY | default "4Gi") -}}
+{{- $wantGpu := and (ne $gpuRaw "") (ne $gpuRaw "0") -}}
+{{- $gpuMiB := "" -}}
+{{- $gpuType := .Values.gpu | default "" -}}
+{{- if not $gpuType -}}
+{{- if .Values.GPU -}}{{- $gpuType = .Values.GPU.Type | default "nvidia" -}}{{- else -}}{{- $gpuType = "nvidia" -}}{{- end -}}
+{{- end -}}
+{{- $isIntel := or (eq $gpuType "intel") (eq $gpuType "intel-gpu") -}}
+{{- $engineImage := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-ming-ov:v1.1.41" "docker.io/beclab/audio-ming:v1.1.41" $isIntel) -}}
+{{- $unifiedMem := and $wantGpu (eq $gpuType "nvidia-gb10") -}}
+{{- if eq $gpuType "intel" -}}
+{{- /* iGPU only: request 6Gi, limit 32Gi. */ -}}
+{{- $memRequest = "6Gi" -}}
+{{- $memLimit = "32Gi" -}}
+{{- else if eq $gpuType "intel-gpu" -}}
+{{- /* Arc: request 2Gi, limit 16Gi. */ -}}
+{{- $memLimit = "16Gi" -}}
+{{- end -}}
+{{- if $wantGpu -}}
+{{- $gpuMiB = include "llmbase.gpuMiB" $gpuRaw -}}
+{{- if $unifiedMem -}}
+{{- $memRequest = printf "%sMi" $gpuMiB -}}
+{{- $memLimit = printf "%sMi" $gpuMiB -}}
+{{- end -}}
+{{- end -}}
+{{- /* Filling ENGINE_ARGS replaces the complete default string. */ -}}
+{{- $engineArgs := trim ($oe.ENGINE_ARGS | default "") -}}
+{{- if eq $engineArgs "" -}}
+{{- $engineArgs = "--shared-voice-dir /data/shared-voices" -}}
+{{- end -}}
+{{- $modelSan := regexReplaceAll "[^a-z0-9]+" (lower $modelName) "-" | trimAll "-" -}}
+{{- $cname := printf "audio-%s" $modelSan | trunc 63 | trimSuffix "-" -}}
+{{- $hfEndpoint := $oe.HF_ENDPOINT | default "" -}}
+{{- $hfToken := $oe.HF_TOKEN | default "" -}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: '{{ .Release.Name }}'
+  namespace: '{{ .Release.Namespace }}'
+  labels:
+    io.kompose.service: audio-engine
+  annotations:
+    audio.bytetrade.io/model: "{{ $modelName }}"
+    audio.bytetrade.io/supports: "{{ $supportsRaw }}"
+{{- if or $isIntel $wantGpu }}
+    applications.app.bytetrade.io/gpu-inject: "{{ $cname }}"
+{{- end }}
+spec:
+  replicas: {{ .Values.workloads.audiomingttsv3.replicaCount }}
+  selector:
+    matchLabels:
+      io.kompose.service: audio-engine
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        io.kompose.network/chrome-default: "true"
+        io.kompose.service: audio-engine
+    spec:
+      restartPolicy: Always
+{{- if eq $gpuType "intel-gpu" }}
+      # Some B70 hosts expose the render node with GID 993 or 994.
+      securityContext:
+        supplementalGroups: [993, 994]
+{{- end }}
+      volumes:
+        - name: hf-cache
+          hostPath:
+            path: "{{ .Values.userspace.appCommon }}/huggingface"
+            type: DirectoryOrCreate
+        - name: data
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/data"
+            type: DirectoryOrCreate
+        - name: voices
+          hostPath:
+            path: "{{ .Values.userspace.appData }}/voices"
+            type: DirectoryOrCreate
+        - name: shared-voices
+          hostPath:
+            path: "{{ .Values.userspace.appCommon }}/tts/voices"
+            type: DirectoryOrCreate
+        - name: run-state
+          hostPath:
+            path: "{{ printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name }}"
+            type: DirectoryOrCreate
+        - name: wrappers
+          configMap:
+            name: audio-wrappers
+            defaultMode: 0555
+{{- if $isIntel }}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+{{- end }}
+      initContainers:
+        - name: init-permissions
+          image: docker.io/beclab/llm-init:v1.7.26
+          command:
+            - python3
+            - -I
+            - -S
+            - -c
+            - |
+              # Only a legacy owner can hand off private 0700 directories and 0600 files.
+              # Keep the lock inode, never read voice data or follow a link.
+              import fcntl, os, stat
+              from contextlib import contextmanager
+
+              @contextmanager
+              def entry(parent, name, directory=False, lock=False, card=False):
+                  flags = os.O_NOFOLLOW | os.O_NONBLOCK
+                  flags |= os.O_DIRECTORY if directory else 0
+                  flags |= (os.O_RDWR | os.O_CREAT) if lock else os.O_RDONLY
+                  if not lock:
+                      s = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                      if not (stat.S_ISDIR if directory else stat.S_ISREG)(s.st_mode):
+                          raise RuntimeError("Unexpected voice entry: " + name)
+                  fd = os.open(name, flags, 0o600, dir_fd=parent)
+                  try:
+                      s = os.fstat(fd)
+                      if not directory and (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1):
+                          raise RuntimeError("Unsafe voice entry: " + name)
+                      if lock:
+                          fcntl.flock(fd, fcntl.LOCK_EX)
+                      if card:
+                          try:
+                              meta = os.stat("meta.json", dir_fd=fd, follow_symlinks=False)
+                          except FileNotFoundError:
+                              yield None
+                              return
+                          if not stat.S_ISREG(meta.st_mode) or meta.st_nlink != 1:
+                              raise RuntimeError("Unsafe voice metadata")
+                      if s.st_uid == 0:
+                          os.fchown(fd, 1000, 1000)
+                      yield fd
+                  finally:
+                      os.close(fd)
+
+              def repair(root, name, files, card=False):
+                  with entry(root, name, directory=True, card=card) as folder:
+                      if folder is not None:
+                          for item in files.intersection(os.listdir(folder)):
+                              with entry(folder, item):
+                                  pass
+
+              def voices(root):
+                  with entry(root, ".voices.lock", lock=True):
+                      for name in os.listdir(root):
+                          # A killed writer may leave staging files without a metadata card.
+                          staging = name.startswith(".voice-")
+                          if (name.startswith(".") and not staging) or name in ("history", "pending"):
+                              continue
+                          if stat.S_ISDIR(os.stat(name, dir_fd=root, follow_symlinks=False).st_mode):
+                              repair(root, name, {"meta.json", "prompt.wav", "prompt.txt"}, card=not staging)
+
+              for path in ("/data/voices", "/data/shared-voices"):
+                  with entry(None, path, directory=True) as root:
+                      voices(root)
+                      if path == "/data/voices":
+                          children = os.listdir(root)
+                          if "pending" in children:
+                              with entry(root, "pending", directory=True) as pending:
+                                  voices(pending)
+                          if "history" in children:
+                              with entry(root, "history", directory=True) as history:
+                                  for name in os.listdir(history):
+                                      if stat.S_ISDIR(os.stat(name, dir_fd=history, follow_symlinks=False).st_mode):
+                                          repair(history, name, {"item.json", "audio.bin"})
+                                      elif name == "chars.json":
+                                          with entry(history, name):
+                                              pass
+          volumeMounts:
+            - name: voices
+              mountPath: /data/voices
+            - name: shared-voices
+              mountPath: /data/shared-voices
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE"]
+            seccompProfile:
+              type: RuntimeDefault
+      containers:
+        - name: {{ $cname }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: "{{ $engineImage }}"
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/wrappers/ming.sh"]
+          env:
+            # PyTorch uses getpass.getuser() even in images without a passwd entry for UID 1000.
+            - name: USER
+              value: olares
+            - name: HOME
+              value: /tmp
+            - name: ENGINE_KIND
+              value: audio
+            - name: MODEL_NAME
+              value: "{{ $modelName }}"
+            - name: MODEL_SOURCE
+              value: "{{ $modelSource }}"
+            - name: MODEL_SUPPORTS
+              value: "{{ $supportsRaw }}"
+            - name: ENGINE_PORT
+              value: "{{ $enginePort }}"
+            - name: LOG_LEVEL
+              value: "{{ $oe.LOG_LEVEL | default "info" }}"
+            - name: WRAPPER_COMMON
+              value: /run/llm-init/wrappers/common.sh
+            - name: OLARES_GPU_MODE
+              value: "{{ $gpuType }}"
+{{- if $engineArgs }}
+            - name: ENGINE_ARGS
+              value: {{ $engineArgs | quote }}
+{{- end }}
+{{- if $wantGpu }}
+            - name: REQUIRED_GPU_MEMORY
+              value: "{{ $gpuRaw }}"
+{{- end }}
+            - name: HF_HOME
+              value: /cache/hf
+            - name: HF_HUB_CACHE
+              value: /cache/hf/hub
+            - name: HUGGINGFACE_HUB_CACHE
+              value: /cache/hf/hub
+{{- if $hfEndpoint }}
+            - name: HF_ENDPOINT
+              value: "{{ $hfEndpoint }}"
+{{- end }}
+{{- if $hfToken }}
+            - name: HF_TOKEN
+              value: "{{ $hfToken }}"
+{{- end }}
+            - name: TZ
+              value: Etc/UTC
+            - name: PUID
+              value: "1000"
+            - name: PGID
+              value: "1000"
+{{- if $wantGpu }}
+            - name: GPU_CORE_UTILIZATION_POLICY
+              value: "{{ $oe.GPU_CORE_UTILIZATION_POLICY | default "disable" }}"
+{{- end }}
+          ports:
+            - name: http
+              containerPort: {{ $enginePort }}
+          # No readinessProbe: Ready at start so the app runs while the model downloads; llm-init gates /v1/*.
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /cache/hf/hub
+            - name: data
+              mountPath: /tmp
+            - name: voices
+              mountPath: /data/voices
+            - name: shared-voices
+              mountPath: /data/shared-voices
+            - name: run-state
+              mountPath: /run/llm-init
+              readOnly: true
+            - name: wrappers
+              mountPath: /wrappers
+              readOnly: true
+{{- if $isIntel }}
+            - name: dshm
+              mountPath: /dev/shm
+{{- end }}
+          resources:
+            requests:
+              cpu: "{{ $cpuRequest }}"
+              memory: "{{ $memRequest }}"
+{{- if and $wantGpu (not $unifiedMem) (not $isIntel) }}
+              nvidia.com/gpumem: {{ $gpuMiB }}
+{{- end }}
+            limits:
+              cpu: "{{ $cpuLimit }}"
+              memory: "{{ $memLimit }}"
+{{- if and $wantGpu (not $unifiedMem) (not $isIntel) }}
+              nvidia.com/gpumem: {{ $gpuMiB }}
+{{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: audio-engine
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: audio-engine
+spec:
+  selector:
+    io.kompose.service: audio-engine
+  ports:
+    - name: http
+      port: {{ $enginePort }}
+      targetPort: {{ $enginePort }}
+  type: ClusterIP
