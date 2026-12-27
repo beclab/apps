@@ -75,6 +75,11 @@ spec:
         io.kompose.service: audio-engine
     spec:
       restartPolicy: Always
+{{- if eq $gpuType "intel-gpu" }}
+      # Some B70 hosts expose the render node with GID 993 or 994.
+      securityContext:
+        supplementalGroups: [993, 994]
+{{- end }}
       volumes:
         - name: hf-cache
           hostPath:
@@ -86,28 +91,30 @@ spec:
             type: DirectoryOrCreate
         - name: run-state
           hostPath:
-            path: "{{ printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name }}"
+            path: "{{ printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name }}"
             type: DirectoryOrCreate
         - name: wrappers
           configMap:
             name: audio-wrappers
             defaultMode: 0555
-{{- if $intel }}
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
-{{- end }}
       containers:
         - name: {{ $cname }}
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "{{ $engineImage }}"
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/nemotron.sh"]
           env:
+            # PyTorch uses getpass.getuser() even in images without a passwd entry for UID 1000.
+            - name: USER
+              value: olares
+            - name: HOME
+              value: /tmp
             - name: ENGINE_KIND
               value: audio
             - name: MODEL_NAME
@@ -162,6 +169,12 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+{{- if $intel }}
+            # Isolate compiled GPU artifacts from downloaded model weights.
+            - name: data
+              subPath: openvino-cache
+              mountPath: /cache/hf/openvino-nemotron
+{{- end }}
             - name: data
               mountPath: /tmp
             - name: run-state
@@ -170,12 +183,6 @@ spec:
             - name: wrappers
               mountPath: /wrappers
               readOnly: true
-{{- if $intel }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
-{{- end }}
           resources:
             requests:
               cpu: "{{ $cpuRequest }}"
