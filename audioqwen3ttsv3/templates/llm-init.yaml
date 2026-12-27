@@ -1,0 +1,240 @@
+{{- /* llm-init (ENGINE_KIND=audio) is the whole entrance: it downloads MODEL_SOURCE and proxies /v1/* to the engine. */ -}}
+{{- $clientDomainENV := split "," .Values.domain.audioqwen3ttsv3 -}}
+{{- $clientDomain := index $clientDomainENV "_0" -}}
+{{- $oe := .Values.olaresEnv | default dict -}}
+{{- $modelSource := $oe.MODEL_SOURCE | default "" -}}
+{{- $modelName := $oe.MODEL_NAME | default "" -}}
+{{- $modelMode := $oe.MODEL_MODE | default "audio" -}}
+{{- /* MODEL_SUPPORTS: bare capability names; llm-init and the engine both take supports_* keys. */ -}}
+{{- $supportsKeys := list -}}
+{{- range $tok := splitList "," ($oe.MODEL_SUPPORTS | default "tts") -}}
+{{- $tok = trim $tok -}}
+{{- if $tok -}}
+{{- $supportsKeys = append $supportsKeys (ternary $tok (printf "supports_%s" $tok) (hasPrefix "supports_" $tok)) -}}
+{{- end -}}
+{{- end -}}
+{{- $modelSupports := join "," $supportsKeys -}}
+{{- $logLevel := $oe.LOG_LEVEL | default "debug" -}}
+{{- $hfEndpoint := $oe.HF_ENDPOINT | default "" -}}
+{{- $hfToken := $oe.HF_TOKEN | default "" -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  # Static name — the engine Deployment uses {{ .Release.Name }} for allowMultipleInstall.
+  name: llminit
+  namespace: '{{ .Release.Namespace }}'
+  labels:
+    io.kompose.service: llm-init
+spec:
+  replicas: {{ .Values.workloads.llminit.replicaCount }}
+  selector:
+    matchLabels:
+      io.kompose.service: llm-init
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        io.kompose.network/chrome-default: "true"
+        io.kompose.service: llm-init
+    spec:
+      restartPolicy: Always
+      volumes:
+        - name: legacy-run-state
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
+            type: DirectoryOrCreate
+        - name: hf-cache
+          hostPath:
+            path: "{{ .Values.userspace.appCommon }}/huggingface"
+            type: DirectoryOrCreate
+        - name: run-state
+          hostPath:
+            path: "{{ $runStateHostPath }}"
+            type: DirectoryOrCreate
+      initContainers:
+        - name: migrate-run-state
+          image: docker.io/beclab/llm-init:v1.7.24
+          command:
+            - python3
+            - -I
+            - -c
+            - |
+              import json, os, shutil, stat
+              from pathlib import Path
+
+              src = Path('/legacy-run-state')
+              dst = Path('/run/llm-init')
+              card = 'model-spec.json'
+              if card in os.listdir(dst):
+                  raise SystemExit(0)
+              # Listing errors must not look like an empty installation.
+              if card not in os.listdir(src):
+                  raise SystemExit(0)
+
+              def copy(source, target):
+                  for entry in source.iterdir():
+                      mode = entry.lstat().st_mode
+                      new = target / entry.name
+                      if stat.S_ISDIR(mode):
+                          new.mkdir()
+                          copy(entry, new)
+                      elif stat.S_ISREG(mode):
+                          shutil.copyfile(entry, new)
+                      else:
+                          raise SystemExit(f'Unsupported legacy entry: {entry.name}')
+
+              # Use a clean private staging area on each attempt. Publish the card last.
+              stage = dst / '.legacy-migration'
+              if os.path.lexists(stage):
+                  shutil.rmtree(stage)
+              stage.mkdir(mode=0o700)
+              copy(src, stage)
+              payload = json.loads((stage / card).read_bytes())
+              if not isinstance(payload, dict) or not payload:
+                  raise SystemExit('Invalid legacy model card. Check the saved settings before retrying.')
+
+              def publish(source, target):
+                  for item in source.iterdir():
+                      if item == stage / card:
+                          continue
+                      dest = target / item.name
+                      if not os.path.lexists(dest):
+                          os.replace(item, dest)
+                      elif item.is_dir() and dest.is_dir() and not dest.is_symlink():
+                          publish(item, dest)
+                      elif dest.is_symlink() or item.is_dir() != dest.is_dir():
+                          raise SystemExit(f'Conflicting runtime path: {dest.name}')
+
+              publish(stage, dst)
+              os.replace(stage / card, dst / card)
+              shutil.rmtree(stage)
+          volumeMounts:
+            - name: legacy-run-state
+              mountPath: /legacy-run-state
+              readOnly: true
+            - name: run-state
+              mountPath: /run/llm-init
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+      containers:
+        - name: llm-init
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: docker.io/beclab/llm-init:v1.7.24
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: ENGINE_KIND
+              value: "audio"
+            - name: MODEL_NAME
+              value: "{{ $modelName }}"
+            - name: MODEL_MODE
+              value: "{{ $modelMode }}"
+            - name: MODEL_SUPPORTS
+              value: "{{ $modelSupports }}"
+            - name: MODEL_SOURCE
+              value: "{{ $modelSource }}"
+{{- if $hfEndpoint }}
+            - name: HF_ENDPOINT
+              value: "{{ $hfEndpoint }}"
+{{- end }}
+{{- if $hfToken }}
+            - name: HF_TOKEN
+              value: "{{ $hfToken }}"
+{{- end }}
+            # Internal HF mirror does not proxy Xet. A 0-byte blob still counts as downloaded.
+            - name: HF_HUB_DISABLE_XET
+              value: "1"
+            - name: MAX_CONCURRENT_DOWNLOADS
+              value: "1"
+            - name: RUN_DIR
+              value: /run/llm-init
+            - name: PORT
+              value: "8090"
+            - name: LOG_LEVEL
+              value: "{{ $logLevel }}"
+            - name: LOG_FORMAT
+              value: json
+            - name: APP_URL
+              value: "https://{{ $clientDomain }}"
+          ports:
+            - name: http
+              containerPort: 8090
+          # Probes stay on /livez (process up), not the engine: llm-init 503-gates /v1/* until the engine is alive.
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: 8090
+            periodSeconds: 30
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /livez
+              port: 8090
+            initialDelaySeconds: 3
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - name: hf-cache
+              mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /prepare/locks
+              subPath: .locks
+            - name: run-state
+              mountPath: /run/llm-init
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 4Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: download-svc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: llm-init
+spec:
+  selector:
+    io.kompose.service: llm-init
+  ports:
+    - name: http
+      port: 8090
+      targetPort: 8090
+  type: ClusterIP
+---
+# The Service behind the sharedEntrances stub: :80 -> llm-init:8090, in-cluster only (no edge, no SSO).
+apiVersion: v1
+kind: Service
+metadata:
+  name: sharedentrances-api
+  namespace: {{ .Release.Namespace }}
+  labels:
+    io.kompose.service: llm-init
+spec:
+  selector:
+    io.kompose.service: llm-init
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8090
+  type: ClusterIP
