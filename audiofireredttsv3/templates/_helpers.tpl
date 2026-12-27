@@ -13,3 +13,7 @@
 {{- int $g -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "firered.defaultArgs" -}}
+--n-timesteps 10 --inference-cfg 2.0 --design-cfg 1.2 --speak-speed 1.0 --ref-min-seconds 3 --ref-max-seconds 30 --ref-max-mb 5 --design-min-chars 3 --design-max-chars 500 --shared-voice-dir /data/shared-voices
+{{- end -}}
