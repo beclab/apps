@@ -1,0 +1,68 @@
+{{- define "ntfy.volumes" -}}
+- name: legacy
+  hostPath:
+    path: '{{ .Values.userspace.appCache }}'
+    type: DirectoryOrCreate
+- name: ntfy-data
+  hostPath:
+    path: '{{ .Values.userspace.appCache }}/ntfy-uid1000'
+    type: DirectoryOrCreate
+{{- end }}
+
+{{- define "ntfy.migration" -}}
+image: docker.io/beclab/python:3.12.12-alpine3.22
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
+resources:
+  requests: {cpu: 50m, memory: 32Mi}
+  limits: {cpu: 500m, memory: 192Mi}
+command: ["python", "-I", "-B", "-c"]
+args:
+  - |
+    PORT = {{ .ctx.Values.port | default 3000 | int }}
+    {{- .ctx.Files.Get "migration.py" | nindent 4 }}
+  - {{ .mode }}
+volumeMounts:
+  - name: legacy
+    mountPath: /legacy
+    readOnly: true
+  - name: ntfy-data
+    mountPath: /transfer
+{{- end }}
+
+{{- if .Release.IsUpgrade }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ntfy-export
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  ttlSecondsAfterFinished: 120
+  activeDeadlineSeconds: 240
+  backoffLimit: 0
+  template:
+    metadata:
+      annotations:
+        linkerd.io/inject: disabled
+      labels:
+        gateway.olares.io/shared-caller-outbound: "false"
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: export-attachments
+          {{- include "ntfy.migration" (dict "ctx" . "mode" "export") | nindent 10 }}
+      volumes:
+        {{- include "ntfy.volumes" . | nindent 8 }}
+{{- end }}
