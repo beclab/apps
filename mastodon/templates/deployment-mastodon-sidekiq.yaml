@@ -42,13 +42,31 @@ spec:
                 topologyKey: kubernetes.io/hostname
               weight: 1
       securityContext:
-        # LinuxServer.io image requires root permissions
-        # fsGroup: 1001
-        # fsGroupChangePolicy: Always
+        fsGroup: 1000
         supplementalGroups: []
         sysctls: []
       initContainers:
+        - name: prepare-rails
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+          image: "docker.io/linuxserver/mastodon:4.7.1"
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              mkdir -p /runtime/config /runtime/tmp /runtime/log /runtime/home
+              cp -R /app/www/config/. /runtime/config/
+          volumeMounts:
+            - name: rails-runtime
+              mountPath: /runtime
         - name: wait-for-web
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
           image: "docker.io/beclab/wait-for:0.1.0"
           args:
             - '-it'
@@ -59,6 +77,11 @@ spec:
           terminationMessagePolicy: File
           imagePullPolicy: IfNotPresent
         - name: wait-for-s3
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
           image: "docker.io/beclab/wait-for:0.1.0"
           args:
             - '-it'
@@ -80,7 +103,10 @@ spec:
               cpu: 500m
               memory: 1Gi
           securityContext:
-            allowPrivilegeEscalation: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
             privileged: false
             readOnlyRootFilesystem: false
             seLinuxOptions: {}
@@ -96,10 +122,14 @@ spec:
               cd /app/www
               bundle exec sidekiq
           env:
+            - name: HOME
+              value: /config
+            - name: RAILS_LOG_TO_STDOUT
+              value: "true"
             - name: PUID
-              value: "0"
+              value: "1000"
             - name: PGID
-              value: "0"
+              value: "1000"
             - name: RAILS_ENV
               value: "production"
             - name: NODE_ENV
@@ -246,6 +276,18 @@ spec:
                 - -c
                 - pgrep -f ^sidekiq
           volumeMounts:
+            - name: rails-runtime
+              mountPath: /app/www/config
+              subPath: config
+            - name: rails-runtime
+              mountPath: /app/www/log
+              subPath: log
+            - name: rails-runtime
+              mountPath: /app/www/tmp
+              subPath: tmp
+            - name: rails-runtime
+              mountPath: /config
+              subPath: home
             - name: empty-dir
               mountPath: /tmp
               subPath: tmp-dir
@@ -253,7 +295,10 @@ spec:
               mountPath: /config/initializers
             - name: system-data
               mountPath: /app/www/public/system
+              subPath: current
       volumes:
+        - name: rails-runtime
+          emptyDir: {}
         - name: empty-dir
           emptyDir:
             medium: Memory
@@ -262,5 +307,5 @@ spec:
             name: mastodon-initializers
         - name: system-data
           hostPath:
-            path: '{{ .Values.userspace.appData }}/mastodon/system'
+            path: '{{ .Values.userspace.appData }}/mastodon/media-rootless'
             type: DirectoryOrCreate
