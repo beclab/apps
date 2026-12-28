@@ -1,4 +1,17 @@
-﻿---
+{{- define "documenso.signingEnv" -}}
+{{- $env := .Values.olaresEnv | default dict -}}
+- name: NEXT_PRIVATE_SIGNING_LOCAL_FILE_CONTENTS
+  valueFrom:
+    secretKeyRef:
+      name: documenso
+      key: NEXT_PRIVATE_SIGNING_LOCAL_FILE_CONTENTS
+- name: NEXT_PRIVATE_SIGNING_PASSPHRASE
+  valueFrom:
+    secretKeyRef:
+      name: documenso
+      key: {{ if $env.NEXT_PRIVATE_SIGNING_LOCAL_FILE_CONTENTS | default "" | trim }}CUSTOM_SIGNING_PASSPHRASE{{ else }}AUTO_SIGNING_PASSPHRASE{{ end }}
+{{- end }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -18,10 +31,112 @@ spec:
       labels:
         app: documenso
     spec:
+      initContainers:
+        - name: prepare-signing
+          image: "docker.io/documenso/documenso:v2.16.0"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 65533
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          env:
+            {{- include "documenso.signingEnv" . | nindent 12 }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              umask 077
+              work=$(mktemp -d)
+              tmp=
+              cleanup() {
+                rm -f "$work/key" "$work/crt" "$work/custom.p12"
+                rmdir "$work"
+                if [ -n "$tmp" ]; then rm -f "$tmp"; fi
+              }
+              trap cleanup EXIT
+              validate() {
+                node -e '
+                  const pfx = require("node:fs").readFileSync(process.argv[1]);
+                  require("node:tls").createSecureContext({ pfx, passphrase: process.env.NEXT_PRIVATE_SIGNING_PASSPHRASE });
+                ' "$1" || { echo "Check the PKCS#12 certificate and its passphrase. No files were replaced." >&2; exit 1; }
+              }
+              if [ -n "$NEXT_PRIVATE_SIGNING_LOCAL_FILE_CONTENTS" ]; then
+                printf '%s' "$NEXT_PRIVATE_SIGNING_LOCAL_FILE_CONTENTS" | openssl base64 -d -A > "$work/custom.p12"
+                validate "$work/custom.p12"
+                exit 0
+              fi
+
+              {{- if and (empty (.Values.olaresEnv.NEXT_PRIVATE_SIGNING_LOCAL_FILE_CONTENTS | default "" | trim)) (.Values.olaresEnv.NEXT_PRIVATE_SIGNING_PASSPHRASE | default "") }}
+              echo "Ignoring custom passphrase without a custom certificate." >&2
+              {{- end }}
+              cd /signing
+              if [ -L olares.p12 ] || { [ -e olares.p12 ] && [ ! -f olares.p12 ]; }; then
+                echo "Expected a regular signing certificate at /signing/olares.p12." >&2
+                exit 1
+              fi
+              # Bootstrap existing installations from the Secret only after verifying the pair.
+              if [ -L olares.pass ] || { [ -e olares.pass ] && [ ! -f olares.pass ]; }; then
+                echo "Expected a regular signing passphrase file." >&2
+                exit 1
+              fi
+              if [ -f olares.pass ]; then
+                NEXT_PRIVATE_SIGNING_PASSPHRASE=$(cat olares.pass)
+                export NEXT_PRIVATE_SIGNING_PASSPHRASE
+              fi
+              test -n "$NEXT_PRIVATE_SIGNING_PASSPHRASE"
+              if [ -f olares.p12 ]; then validate olares.p12; fi
+              # Publish the passphrase first so interrupted generation can safely resume.
+              if [ ! -f olares.pass ]; then
+                tmp=$(mktemp /signing/.new-pass.XXXXXX)
+                printf '%s' "$NEXT_PRIVATE_SIGNING_PASSPHRASE" > "$tmp"
+                chmod 0640 "$tmp"
+                ln "$tmp" olares.pass
+                rm -f "$tmp"
+                tmp=
+              fi
+              if [ -f olares.p12 ]; then exit 0; fi
+              openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -subj "/CN=Documenso Local Signing" \
+                -addext "basicConstraints=critical,CA:FALSE" -addext "keyUsage=critical,digitalSignature,nonRepudiation" \
+                -keyout "$work/key" -out "$work/crt"
+              # Publish without overwriting an existing identity.
+              tmp=$(mktemp /signing/.new-p12.XXXXXX)
+              openssl pkcs12 -export -out "$tmp" -inkey "$work/key" -in "$work/crt" \
+                -passout env:NEXT_PRIVATE_SIGNING_PASSPHRASE
+              validate "$tmp"
+              chmod 0640 "$tmp"
+              ln "$tmp" olares.p12
+          volumeMounts:
+            - name: documenso-cert
+              mountPath: /signing
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
       containers:
         - name: documenso
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            runAsGroup: 65533
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/documenso/documenso:v2.16.0"
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              if [ -z "$NEXT_PRIVATE_SIGNING_LOCAL_FILE_CONTENTS" ]; then
+                NEXT_PRIVATE_SIGNING_PASSPHRASE=$(cat /opt/documenso/signing/olares.pass)
+                test -n "$NEXT_PRIVATE_SIGNING_PASSPHRASE"
+                export NEXT_PRIVATE_SIGNING_PASSPHRASE
+              fi
+              exec docker-entrypoint.sh sh start.sh
           env:
+            {{- include "documenso.signingEnv" . | nindent 12 }}
             - name: PGID
               value: "1000"
             - name: PUID
@@ -91,7 +206,8 @@ spec:
               containerPort: 3000
               protocol: TCP
           volumeMounts:
-            - mountPath: /opt/documenso/cert.p12
+            - mountPath: /opt/documenso/signing
+              readOnly: true
               name: documenso-cert
       volumes:
         - name: documenso-cert
