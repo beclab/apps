@@ -4,29 +4,80 @@ metadata:
   name: blender-mcp-scripts
   namespace: {{ .Release.Namespace }}
 data:
-  mcp-install: |
-    #!/usr/bin/with-contenv bash
-    # Fetch the upstream blender-mcp addon into Blender's startup scripts. The
-    # browser-visible Blender loads it and auto-starts port 9876, so agents and
-    # the Selkies UI share one scene.
+  prepare: |
+    #!/bin/bash
     set -euo pipefail
-    # The NVIDIA chart mounts this launcher. Both desktop menus use /usr/bin/blender.
-    if [[ -x /usr/local/bin/blender ]]; then
-      if [[ -f /usr/bin/blender && ! -L /usr/bin/blender ]]; then
-        # The ARM64 image installs the distro executable at the menu path.
-        mv /usr/bin/blender /usr/bin/blender.real
-      fi
-      if [[ -x /usr/bin/blender.real || "$(readlink /usr/bin/blender || true)" == /blender/blender ]]; then
-        ln -sfn /usr/local/bin/blender /usr/bin/blender
+    umask 077
+    mkdir -p /runtime/exchange
+    # Keep the add-on used by the UI and MCP server identical across restarts.
+    revision=ed60f22a78d1a30e57178622092dcb6bda0fa9e6
+    digest=cf957619f04998be726da94d8b6407f6ff0802715b7302b85cfd13b96938c6eb
+    addon=/startup/blender_mcp.py
+    verify() { echo "$digest  $1" | sha256sum -c - >/dev/null 2>&1; }
+    rm -f /runtime/exchange/.addon-unavailable
+    if [[ ! -f "$addon" ]] || ! verify "$addon"; then
+      tmp=$(mktemp /startup/.addon.XXXXXX)
+      trap 'rm -f "$tmp"' EXIT
+      for url in "https://raw.githubusercontent.com/ahujasid/blender-mcp/$revision/addon.py" \
+                 "https://cdn.jsdelivr.net/gh/ahujasid/blender-mcp@$revision/addon.py"; do
+        if curl -fsSL --connect-timeout 10 --max-time 60 -o "$tmp" "$url" && verify "$tmp"; then
+          mv -f "$tmp" "$addon"
+          break
+        fi
+      done
+      if ! verify "$addon"; then
+        # Never let Blender import a stale or corrupted Python script.
+        if [[ -e "$addon" || -L "$addon" ]]; then
+          mv -f "$addon" "$addon.disabled"
+        fi
+        touch /runtime/exchange/.addon-unavailable
+        echo 'Warning: Blender MCP add-on unavailable. Starting the desktop without MCP.' >&2
       fi
     fi
-    mkdir -p /config/mcp-scripts/startup
-    curl -fsSL --max-time 60 -o /config/mcp-scripts/startup/blender_mcp.py \
-      https://raw.githubusercontent.com/ahujasid/blender-mcp/main/addon.py
-    chown 1000:1000 \
-      /config/mcp-scripts \
-      /config/mcp-scripts/startup \
-      /config/mcp-scripts/startup/blender_mcp.py
+    # Keep the stock desktop menus without rewriting system binaries.
+    for desktop in labwc openbox; do
+      menu=/defaults/menu.xml
+      if [[ $desktop == labwc ]]; then menu=/defaults/menu_wayland.xml; fi
+      sed 's|/usr/bin/blender|blender|g' "$menu" > "/runtime/$desktop.xml"
+    done
+  start: |
+    #!/bin/bash
+    set -euo pipefail
+    export HOME=/config USER=abc LOGNAME=abc
+    export XDG_RUNTIME_DIR="$HOME/.XDG" XAUTHORITY="$HOME/.XDG/Xauthority"
+    export DISPLAY=:0 WAYLAND_DISPLAY=wayland-0 XCURSOR_THEME=breeze_cursors
+    export SELKIES_WM=true SELKIES_WAYLAND_SOCKET_INDEX=0 SELKIES_ENABLE_DUAL_MODE=false
+    export SELKIES_UI_TITLE="$TITLE" SELKIES_UI_ICON=/usr/share/selkies/www/icon.png
+    # Selkies checks ~/.local/bin/proot before enabling its Apps panel.
+    # Initialize the bundled tools as the session user, without s6 or chown.
+    bin="$HOME/.local/bin"
+    mkdir -p "$bin"
+    for tool in /proot-apps/{proot,proot-apps,jq,ncat,pversion}; do
+      dest="$bin/${tool##*/}"
+      if ! cmp -s "$tool" "$dest" || [[ -x "$tool" && ! -x "$dest" ]]; then
+        cp --remove-destination "$tool" "$dest"
+      fi
+    done
+    if [[ ! -e "$bin/bwrap" && ! -L "$bin/bwrap" ]]; then
+      ln -s proot "$bin/bwrap"
+    fi
+    export PATH="/usr/local/bin:$bin:$PATH"
+    mkdir -p "$XDG_RUNTIME_DIR" "$HOME/.config/labwc" "$HOME/ssl" /tmp/.X11-unix
+    chmod 0700 "$XDG_RUNTIME_DIR"
+    rm -f "$XDG_RUNTIME_DIR/selkies-autostart.lock"
+    if [[ ! -s "$HOME/ssl/cert.key" || ! -s "$HOME/ssl/cert.pem" ]]; then
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -days 365 -subj /CN=localhost -keyout "$HOME/ssl/cert.key" -out "$HOME/ssl/cert.pem"
+    fi
+    if [[ ! -e "$HOME/.config/labwc/autostart" ]]; then
+      cp /defaults/autostart_wayland "$HOME/.config/labwc/autostart"
+    fi
+    if [[ -c /dev/dri/renderD128 && ! -e /dev/dri/renderD129 && "$AUTO_GPU" == true ]]; then
+      export DRI_NODE=/dev/dri/renderD128 DRINODE=/dev/dri/renderD128
+    fi
+    exec /usr/bin/selkies session --public --runtime-dir="$XDG_RUNTIME_DIR" \
+      --session="bash /defaults/startwm.sh" --wayland-session="bash /defaults/startwm_wayland.sh" \
+      --port=3000 --https-port=3001 --https-cert="$HOME/ssl/cert.pem" --https-key="$HOME/ssl/cert.key"
   blender-launcher: |
     #!/bin/bash
     # Keep the desktop capture library out of Blender's GPU process.
@@ -44,7 +95,7 @@ data:
     fi
     # Blender 5.3 defaults to Vulkan, whose NVIDIA swapchain cannot present
     # to the nested labwc session, leaving the window black.
-    if [[ -x /usr/bin/blender.real ]]; then
-      exec /usr/bin/blender.real --gpu-backend opengl "$@"
+    if [[ ! -x /blender/blender ]]; then
+      exec /usr/bin/blender --gpu-backend opengl "$@"
     fi
     exec /blender/blender --gpu-backend opengl "$@"
