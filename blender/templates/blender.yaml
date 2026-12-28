@@ -27,6 +27,8 @@ spec:
       io.kompose.service: blender
   template:
     metadata:
+      annotations:
+        checksum/scripts: {{ include (print $.Template.BasePath "/mcp-configmap.yaml") . | sha256sum | quote }}
       labels:
         io.kompose.service: blender
     spec:
@@ -38,33 +40,42 @@ spec:
           - 994
       {{- end }}
       initContainers:
-        - name: init-permissions
-          image: docker.io/beclab/aboveos-busybox:1.37.0
+        - name: prepare-blender
+          image: docker.io/linuxserver/blender:5.3.1
           imagePullPolicy: IfNotPresent
           securityContext:
-            runAsUser: 0
-          command:
-            - sh
-            - -c
-            - |
-              set -e
-              mkdir -p /config /config/mcp-scripts
-              chown 1000:1000 /config /config/mcp-scripts
-              chmod 0777 /mcp-exchange
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+          command: ["bash", "/scripts/prepare"]
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 256Mi}
           volumeMounts:
             - name: config
-              mountPath: /config
-            - name: mcp-exchange
-              mountPath: /mcp-exchange
+              mountPath: /startup
+              subPath: mcp-scripts/startup
+            - name: blender-runtime
+              mountPath: /runtime
+            - name: blender-mcp-scripts
+              mountPath: /scripts
+              readOnly: true
       containers:
         - name: blender
           image: docker.io/linuxserver/blender:5.3.1
           imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+          command: ["bash", "/scripts/start"]
           env:
-            - name: PUID
-              value: "1000"
-            - name: PGID
-              value: "1000"
+            - name: HOME
+              value: /config
+            - name: AUTO_GPU
+              value: {{ $isGpuMode | quote }}
             - name: TZ
               value: Etc/UTC
             - name: TITLE
@@ -107,9 +118,6 @@ spec:
             # picks NVENC / Zink instead of the Intel render node.
             - name: NVIDIA_DRIVER_CAPABILITIES
               value: all
-            {{- else }}
-            - name: AUTO_GPU
-              value: "false"
             {{- end }}
           ports:
             - name: http
@@ -156,19 +164,32 @@ spec:
             - name: dshm
               mountPath: /dev/shm
             - name: blender-mcp-scripts
-              mountPath: /custom-cont-init.d
+              mountPath: /scripts
               readOnly: true
-            - name: mcp-exchange
+            - name: blender-runtime
               mountPath: /mcp-exchange
+              subPath: exchange
+            - name: blender-runtime
+              mountPath: /etc/xdg/labwc/menu.xml
+              subPath: labwc.xml
+              readOnly: true
+            - name: blender-runtime
+              mountPath: /etc/xdg/openbox/menu.xml
+              subPath: openbox.xml
+              readOnly: true
         - name: blender-mcp
           image: docker.io/beclab/astral-sh-uv:python3.12-bookworm-slim
           imagePullPolicy: IfNotPresent
           securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
             runAsUser: 1000
             runAsGroup: 1000
           env:
             - name: HOME
               value: /tmp
+            - name: UV_HTTP_TIMEOUT
+              value: "90"
             - name: UV_CACHE_DIR
               value: /tmp/uv-cache
             # get_viewport_screenshot has the MCP server pick a temp path and
@@ -190,7 +211,15 @@ spec:
             - |
               set -e
               python3 - <<'PY'
-              import socket, sys, time
+              import os, socket, sys, time
+              if os.path.exists('/mcp-exchange/.addon-unavailable'):
+                  # Keep the optional endpoint explicit while the desktop remains usable.
+                  from http.server import BaseHTTPRequestHandler, HTTPServer
+                  class Unavailable(BaseHTTPRequestHandler):
+                      def do_GET(self):
+                          self.send_error(503, "MCP add-on unavailable. Restart Blender to retry.")
+                      do_POST = do_GET
+                  HTTPServer(('0.0.0.0', 8765), Unavailable).serve_forever()
               for _ in range(90):
                   s = socket.socket()
                   s.settimeout(1)
@@ -236,7 +265,7 @@ spec:
               set -- "$@" --allowed-host '{{ $host }}' --allowed-host '{{ $host }}:*'
               {{- end }}
               exec uvx --with "mcp<2.0.0" mcp-proxy==0.15.0 --host 0.0.0.0 --port 8765 --stateless "$@" -- \
-                env BLENDER_HOST=127.0.0.1 BLENDER_PORT=9876 \
+                env UV_CACHE_DIR=/tmp/uv-cache UV_HTTP_TIMEOUT=90 BLENDER_HOST=127.0.0.1 BLENDER_PORT=9876 \
                     BLENDER_MCP_SAFE_MODE=1 DISABLE_TELEMETRY=true \
                     BLENDER_MCP_DISABLE_TELEMETRY=true \
                     TMPDIR=/mcp-exchange \
@@ -267,8 +296,9 @@ spec:
           volumeMounts:
             - name: uv-cache
               mountPath: /tmp
-            - name: mcp-exchange
+            - name: blender-runtime
               mountPath: /mcp-exchange
+              subPath: exchange
       restartPolicy: Always
       volumes:
         - name: config
@@ -288,8 +318,10 @@ spec:
             name: blender-mcp-scripts
             defaultMode: 0755
             items:
-              - key: mcp-install
-                path: mcp-install
+              - key: prepare
+                path: prepare
+              - key: start
+                path: start
         {{- if $isNvidiaMode }}
         - name: blender-launcher
           configMap:
@@ -301,7 +333,7 @@ spec:
         {{- end }}
         - name: uv-cache
           emptyDir: {}
-        - name: mcp-exchange
+        - name: blender-runtime
           emptyDir: {}
 ---
 apiVersion: v1
