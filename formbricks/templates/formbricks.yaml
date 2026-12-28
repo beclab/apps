@@ -26,6 +26,10 @@ spec:
     spec:
       initContainers:
         - name: migrate-appcache-to-appdata
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1001
           image: "docker.io/beclab/busybox:1.37"
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
@@ -36,26 +40,34 @@ spec:
               DEST=/new-data
               MARKER="${DEST}/.migration_from_appcache_done"
 
-              if [ -f "$MARKER" ]; then
-                echo "[migrate] marker present, skip."
-                exit 0
+              # Only migrate once. A failed copy is retried on the next start.
+              if [ ! -f "$MARKER" ]; then
+                if [ ! -f "$DEST/.copying-appcache" ]; then
+                  existing=$(find "$DEST" -mindepth 1 ! -path "$DEST/formbricks" -print -quit)
+                  if [ -n "$existing" ]; then
+                    echo "existing data" > "$MARKER"
+                  else
+                    touch "$DEST/.copying-appcache"
+                  fi
+                fi
+                if [ ! -f "$MARKER" ]; then
+                  legacy=$(find "$SOURCE" -mindepth 1 -print -quit)
+                  if [ -n "$legacy" ]; then
+                    cp -R "$SOURCE"/. "$DEST"/
+                  fi
+                  echo "complete" > "$MARKER"
+                  rm -f "$DEST/.copying-appcache"
+                fi
               fi
 
-              if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-                echo "[migrate] appData already has data, skip."
-                echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                exit 0
-              fi
-
-              if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-                echo "[migrate] copying appCache -> appData..."
-                cp -a "$SOURCE"/. "$DEST"/
-                echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                echo "[migrate] done; legacy appCache left intact for rollback."
-              else
-                echo "[migrate] no legacy data, fresh install."
-                echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              fi
+              # The platform creates the mount as 1000. Web runs as 1001.
+              # Share only the SAML directory with the Web group.
+              saml="$DEST/formbricks"
+              test ! -L "$saml"
+              mkdir -p "$saml"
+              # Olares re-prepares this mount on start. Leave SAML files untouched.
+              chgrp 1001 "$saml"
+              chmod 2770 "$saml"
           volumeMounts:
             - name: formbricks-data-legacy
               mountPath: /old-data
@@ -63,6 +75,10 @@ spec:
             - name: formbricks-data
               mountPath: /new-data
         - name: formbricks-migrate
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            runAsGroup: 1001
           image: docker.io/beclab/formbricks-formbricks:5.1.4
           command: ["sh", "-c"]
           args:
@@ -86,6 +102,10 @@ spec:
               cpu: 1000m
               memory: 1Gi
         - name: hub-migrate
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 100
+            runAsGroup: 100
           image: docker.io/beclab/formbricks-hub:0.8.1
           command: ["sh", "-c"]
           args:
@@ -112,6 +132,10 @@ spec:
               memory: 512Mi
       containers:
         - name: formbricks
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            runAsGroup: 1001
           image: docker.io/beclab/formbricks-formbricks:5.1.4
           readinessProbe:
             httpGet:
@@ -227,6 +251,10 @@ spec:
               name: formbricks-data
               subPath: formbricks
         - name: hub
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 100
+            runAsGroup: 100
           image: docker.io/beclab/formbricks-hub:0.8.1
           env:
             - name: API_KEY
@@ -256,6 +284,10 @@ spec:
               cpu: 500m
               memory: 512Mi
         - name: cube
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
           image: cubejs/cube:v1.7.3
           env:
             - name: CUBEJS_DB_TYPE
