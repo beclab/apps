@@ -23,36 +23,63 @@ spec:
     spec:
       initContainers:
         - name: migrate-appcache-to-appdata
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 33
           image: "docker.io/beclab/busybox:1.37"
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
             - |
               set -e
-              SOURCE=/old-data
-              DEST=/new-data
-              MARKER="${DEST}/.migration_from_appcache_done"
-
-              if [ -f "$MARKER" ]; then
-                echo "[migrate] marker present, skip."
-                exit 0
+              # Work on a private copy. Old user directories can be readable by
+              # www-data but unwritable by UID 1000 even with the same group.
+              cd /new-data
+              test ! -L current
+              if [ -f current/.uid1000-ready ]; then exit 0; fi
+              # Kubelet can pre-create the two subPath mount points.
+              if [ -e current ]; then
+                test -d current
+                unexpected=$(find current -mindepth 1 ! -path current/data ! -path current/extensions -print -quit)
+                test -z "$unexpected"
+                for dir in current/data current/extensions; do
+                  test ! -L "$dir"
+                  if [ -e "$dir" ]; then test -d "$dir"; fi
+                done
+                # The parent belongs to this UID but the placeholders can be root-owned.
+                empty=$(mktemp -d .mounts.XXXXXX)
+                rmdir "$empty"
+                mv current "$empty"
               fi
-
-              if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-                echo "[migrate] appData already has data, skip."
-                echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                exit 0
+              SOURCE=/new-data
+              if [ ! -f .migration_from_appcache_done ] && [ ! -f data/config.php ]; then
+                existing=
+                for dir in data extensions; do
+                  test ! -L "$dir"
+                  if [ -d "$dir" ]; then existing="$existing$(find "$dir" -mindepth 1 -print -quit)"; fi
+                done
+                if [ -z "$existing" ] || [ -f .copying-appcache ]; then SOURCE=/old-data; fi
               fi
-
-              if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-                echo "[migrate] copying appCache -> appData..."
-                cp -a "$SOURCE"/. "$DEST"/
-                echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                echo "[migrate] done; legacy appCache left intact for rollback."
-              else
-                echo "[migrate] no legacy data, fresh install."
-                echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              fi
+              umask 027
+              stage=$(mktemp -d .uid1000.XXXXXX)
+              trap 'rm -rf "$stage"' EXIT
+              for dir in data extensions; do
+                mkdir "$stage/$dir"
+                src="$SOURCE/$dir"
+                test ! -L "$src"
+                if [ -d "$src" ]; then
+                  link=$(find "$src" -type l -print -quit)
+                  if [ -n "$link" ]; then echo "Unexpected symlink in $dir" >&2; exit 1; fi
+                  cp -R "$src"/. "$stage/$dir/"
+                elif [ -e "$src" ]; then
+                  echo "Expected directory: $src" >&2
+                  exit 1
+                fi
+              done
+              touch "$stage/.uid1000-ready"
+              mv "$stage" current
+              trap - EXIT
           volumeMounts:
             - name: freshrss-data-legacy
               mountPath: /old-data
@@ -60,6 +87,10 @@ spec:
             - name: freshrss-data
               mountPath: /new-data
         - name: init-config
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 33
           image: docker.io/freshrss/freshrss:1.30.4
           command:
             - sh
@@ -89,13 +120,54 @@ spec:
           volumeMounts:
             - name: freshrss-data
               mountPath: /data
-              subPath: data
+              subPath: current/data
             - name: freshrss-config
               mountPath: /data/config.custom.php
               subPath: config.custom.php
       containers:
         - name: freshrss
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 33
           image: docker.io/freshrss/freshrss:1.30.4
+          # Older installations grant www-data (GID 33) write access.
+          command: ["/bin/bash", "-ec"]
+          args:
+            - |
+              work=$(mktemp -d)
+              export APACHE_RUN_DIR="$work" APACHE_LOCK_DIR="$work" APACHE_LOG_DIR="$work"
+              export APACHE_PID_FILE="$work/apache.pid" APACHE_RUN_USER=www-data APACHE_RUN_GROUP=www-data
+              export PHP_INI_SCAN_DIR=":$work"
+              printf 'date.timezone=%s\npost_max_size=32M\nupload_max_filesize=32M\nsession.upload_progress.enabled=Off\n' "$TZ" > "$work/runtime.ini"
+              sed "s/^Listen .*/Listen $LISTEN/" /etc/apache2/sites-available/FreshRSS.Apache.conf > "$work/site.conf"
+              # Apply the image's proxy settings to the private Apache config only.
+              if [ "$TRUSTED_PROXY" = 0 ]; then
+                sed -i '/^[[:space:]]*RemoteIP/s/^/#/' "$work/site.conf"
+              elif [ -n "$TRUSTED_PROXY" ]; then
+                [[ "$TRUSTED_PROXY" =~ ^[0-9a-fA-F.:/\ ]+$ ]] || { echo "Invalid proxy address list" >&2; exit 1; }
+                sed -i "s|^[[:space:]]*RemoteIPInternalProxy .*|RemoteIPInternalProxy $TRUSTED_PROXY|" "$work/site.conf"
+              fi
+              sed "s|^IncludeOptional sites-enabled/.*|Include $work/site.conf|" /etc/apache2/apache2.conf > "$work/apache.conf"
+              php -f cli/prepare.php
+              mapfile -t install_args <<< "$FRESHRSS_INSTALL"
+              php -f cli/do-install.php -- "${install_args[@]}" || test "$?" = 3
+              mapfile -t user_args <<< "$FRESHRSS_USER"
+              if php -f cli/create-user.php -- "${user_args[@]}"; then
+                php cli/actualize-user.php --user "$ADMIN_NAME"
+              else
+                test "$?" = 3
+              fi
+              # Run scheduled updates without a root cron daemon.
+              (
+                while sleep "$((60 - 10#$(date +%S)))"; do
+                  minute=$((10#$(date +%M)))
+                  case ",$CRON_MIN," in
+                    *",$minute,"*) php app/actualize_script.php || echo "Feed refresh failed" >&2 ;;
+                  esac
+                done
+              ) &
+              exec apache2 -d /etc/apache2 -f "$work/apache.conf" -DFOREGROUND
           envFrom:
             - configMapRef:
                 name: freshrss-env
@@ -103,6 +175,7 @@ spec:
             exec:
               command:
                 - cli/health.php
+                - --url=http://127.0.0.1:8081/api/
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 5
@@ -112,6 +185,7 @@ spec:
             exec:
               command:
                 - cli/health.php
+                - --url=http://127.0.0.1:8081/api/
             initialDelaySeconds: 60
             periodSeconds: 75
             timeoutSeconds: 10
@@ -125,15 +199,15 @@ spec:
               cpu: 100m
               memory: 128Mi
           ports:
-            - containerPort: 80
+            - containerPort: 8081
               name: http
           volumeMounts:
             - name: freshrss-data
               mountPath: /var/www/FreshRSS/data
-              subPath: data
+              subPath: current/data
             - name: freshrss-data
               mountPath: /var/www/FreshRSS/extensions
-              subPath: extensions
+              subPath: current/extensions
             - name: freshrss-config
               mountPath: /var/www/FreshRSS/data/config.custom.php
               subPath: config.custom.php
@@ -166,7 +240,7 @@ spec:
   ports:
     - name: "{{ .Values.port | default 3000 }}"
       port: {{ .Values.port | default 3000 }}
-      targetPort: {{ .Values.port | default 3000 }}
+      targetPort: 8081
       protocol: TCP
   selector:
     io.kompose.service: freshrss
@@ -185,7 +259,7 @@ spec:
   ports:
     - name: "{{ .Values.port | default 3000 }}"
       port: 80
-      targetPort: {{ .Values.port | default 3000 }}
+      targetPort: 8081
   selector:
     io.kompose.service: freshrss
 status:
