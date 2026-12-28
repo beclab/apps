@@ -31,50 +31,26 @@ spec:
       
       restartPolicy: OnFailure
       securityContext:
-        # LinuxServer.io image requires root permissions
-        # fsGroup: 1001
-        # fsGroupChangePolicy: Always
+        fsGroup: 1000
         supplementalGroups: []
         sysctls: []
       automountServiceAccountToken: false
       initContainers:
-        - name: copy-assets-dir
-          image: "docker.io/linuxserver/mastodon:4.7.1"
-          imagePullPolicy: IfNotPresent
-          command:
-            - /bin/bash
-          args:
-            - -ec
-            - |
-              #!/bin/bash
-              # LinuxServer.io image path is /app/www
-              cp -r /app/www/public/* /public 2>/dev/null || echo "Assets directory may not exist yet, skipping..."
+        - name: prepare-rails
           securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
             allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-              - ALL
-            privileged: false
-            readOnlyRootFilesystem: true
-            seLinuxOptions: {}
-            seccompProfile:
-              type: RuntimeDefault
-          resources:
-            limits:
-              cpu: 750m
-              ephemeral-storage: 1024Mi
-              memory: 768Mi
-            requests:
-              cpu: 1m
-              ephemeral-storage: 50Mi
-              memory: 512Mi
+          image: "docker.io/linuxserver/mastodon:4.7.1"
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              mkdir -p /runtime/config /runtime/tmp /runtime/log /runtime/home
+              cp -R /app/www/config/. /runtime/config/
           volumeMounts:
-            - name: empty-dir
-              mountPath: /tmp
-              subPath: tmp-dir
-            - name: empty-dir
-              mountPath: /public
-              subPath: app-public-dir
+            - name: rails-runtime
+              mountPath: /runtime
       containers:
         # We separate the job in multiple containers to be able to run them in parallel. We put everything on the same job
         # as it follows the Job Pattern best practices
@@ -88,6 +64,9 @@ spec:
           args:
             - /scripts/migrate-and-create-admin.sh
           securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
             allowPrivilegeEscalation: false
             capabilities:
               drop:
@@ -98,10 +77,14 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           env:
+            - name: HOME
+              value: /config
+            - name: RAILS_LOG_TO_STDOUT
+              value: "true"
             - name: PUID
-              value: "0"
+              value: "1000"
             - name: PGID
-              value: "0"
+              value: "1000"
             - name: MASTODON_DATABASE_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -133,83 +116,25 @@ spec:
             - secretRef:
                 name: mastodon-default
           volumeMounts:
-            - name: scripts
-              mountPath: /scripts
-          resources:
-            limits: {}
-            requests: {}
-        - name: mastodon-assets-precompile
-          image: "docker.io/linuxserver/mastodon:4.7.1"
-          imagePullPolicy: IfNotPresent
-          command:
-            - /bin/bash
-            - -ec
-          args:
-            - /scripts/precompile-assets.sh
-          securityContext:
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop:
-              - ALL
-            privileged: false
-            readOnlyRootFilesystem: false
-            seLinuxOptions: {}
-            seccompProfile:
-              type: RuntimeDefault
-          env:
-            - name: PUID
-              value: "0"
-            - name: PGID
-              value: "0"
-            - name: MASTODON_S3_HOSTNAME
-              value: "{{ .Values.minio.host }}"
-            - name: MASTODON_S3_PORT_NUMBER
-              value: "{{ .Values.minio.port }}"
-            {{- if .Values.storage.s3Enabled }}
-            - name: MASTODON_AWS_ACCESS_KEY_ID
-              valueFrom:
-                secretKeyRef:
-                  name: mastodon-default
-                  key: MASTODON_AWS_ACCESS_KEY_ID
-            - name: MASTODON_AWS_SECRET_ACCESS_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: mastodon-default
-                  key: MASTODON_AWS_SECRET_ACCESS_KEY
-            {{- end }}
-            # Redis authentication info (asset precompilation requires Redis)
-            - name: MASTODON_REDIS_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: mastodon-redis
-                  key: "redis-password"
-            - name: REDIS_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: mastodon-redis
-                  key: "redis-password"
-          envFrom:
-            - configMapRef:
-                name: mastodon-default
-            - secretRef:
-                name: mastodon-default
-          volumeMounts:
-            - name: empty-dir
+            - name: rails-runtime
+              mountPath: /app/www/config
+              subPath: config
+            - name: rails-runtime
+              mountPath: /app/www/log
+              subPath: log
+            - name: rails-runtime
               mountPath: /app/www/tmp
-              subPath: app-tmp-dir
-            - name: empty-dir
-              mountPath: /app/www/public
-              subPath: app-public-dir
-            - name: empty-dir
-              mountPath: /tmp
-              subPath: tmp-dir
+              subPath: tmp
+            - name: rails-runtime
+              mountPath: /config
+              subPath: home
             - name: scripts
               mountPath: /scripts
           resources:
             limits: {}
             requests: {}
       volumes:
-        - name: empty-dir
+        - name: rails-runtime
           emptyDir: {}
         - name: scripts
           configMap:

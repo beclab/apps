@@ -35,7 +35,7 @@ spec:
     spec:
       
       securityContext:
-        fsGroup: 1001
+        fsGroup: 1000
       serviceAccountName: mastodon-redis
       affinity:
         podAntiAffinity:
@@ -51,57 +51,59 @@ spec:
       terminationGracePeriodSeconds: 30
       initContainers:
         - name: migrate-appcache-to-appdata
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
           image: "docker.io/beclab/busybox:1.37"
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
             - |
               set -e
-              SOURCE=/old-data
-              DEST=/new-data
-              MARKER="${DEST}/.migration_from_appcache_done"
-              if [ -f "$MARKER" ]; then echo "[migrate] marker present, skip."; exit 0; fi
-              if [ -n "$(ls -A "$DEST" 2>/dev/null | grep -v '^\.migration_from_appcache_done$' || true)" ]; then
-                echo "[migrate] appData already has data, skip."
-                echo "skipped existing dest at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
+              cd /new-data
+              for item in staging current .publishing .migrated; do test ! -L "$item"; done
+              if [ -f .migrated ]; then test -d current; exit 0; fi
+              # A rename succeeded if the staged directory disappeared after we recorded intent.
+              if [ -f .publishing ] && [ ! -e staging ] && [ -d current ]; then
+                mv .publishing .migrated
                 exit 0
               fi
-              if [ -n "$(ls -A "$SOURCE" 2>/dev/null || true)" ]; then
-                echo "[migrate] copying appCache -> appData..."
-                cp -a "$SOURCE"/. "$DEST"/
-                echo "migrated from appCache at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-                echo "[migrate] done; legacy appCache left intact for rollback."
-              else
-                echo "[migrate] no legacy data, fresh install."
-                echo "fresh install at $(date -Iseconds 2>/dev/null || date)" > "$MARKER"
-              fi
+              # Clear intent before resetting the private scratch directory. Never replace live data.
+              if [ -e current ]; then rmdir current; fi
+              rm -f .publishing
+              rm -rf staging
+              SOURCE=/legacy
+              test -r "$SOURCE" && test -x "$SOURCE" || exit 1
+              entries=$(ls -A "$SOURCE")
+              if [ -z "$entries" ]; then SOURCE=/old-data; fi
+              test -r "$SOURCE" && test -x "$SOURCE" || exit 1
+              links=$(find "$SOURCE" -type l -print -quit)
+              if [ -n "$links" ]; then echo "Unexpected Redis symlink" >&2; exit 1; fi
+              mkdir staging
+              cp -R "$SOURCE"/. staging/
+              touch .publishing
+              mv staging current
+              mv .publishing .migrated
           volumeMounts:
+            - name: old-redis
+              mountPath: /legacy
+              readOnly: true
             - name: redis-data-legacy
               mountPath: /old-data
               readOnly: true
             - name: redis-data
               mountPath: /new-data
-        - name: volume-permissions
-          image: docker.io/beclab/aboveos-busybox:1.37.0
-          imagePullPolicy: IfNotPresent
-          command:
-            - sh
-            - -c
-            - |
-              chown -R 1001:1001 /data
-              chmod -R 755 /data
-          securityContext:
-            runAsUser: 0
-          volumeMounts:
-            - name: redis-data
-              mountPath: /data
       containers:
         - name: redis
           image: "docker.io/beclab/redis:7.0.4"
           imagePullPolicy: "IfNotPresent"
           securityContext:
-            runAsUser: 1001
-            runAsGroup: 1001
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            runAsUser: 1000
+            runAsGroup: 1000
           command:
             - /bin/bash
           args:
@@ -163,6 +165,7 @@ spec:
               mountPath: /health
             - name: redis-data
               mountPath: /data
+              subPath: current
             - name: config
               mountPath: /opt/bitnami/redis/mounted-etc
             - name: redis-tmp-conf
@@ -189,7 +192,11 @@ spec:
           hostPath:
             type: DirectoryOrCreate
             path: '{{ .Values.userspace.appCache }}/redis'
-        - name: redis-data
+        - name: old-redis
           hostPath:
             path: '{{ .Values.userspace.appData }}/redis'
+            type: DirectoryOrCreate
+        - name: redis-data
+          hostPath:
+            path: '{{ .Values.userspace.appData }}/redis-rootless'
             type: DirectoryOrCreate

@@ -44,14 +44,78 @@ spec:
                 topologyKey: kubernetes.io/hostname
               weight: 1
       securityContext:
-        # LinuxServer.io image requires root permissions to write to certain directories
-        # fsGroup: 1001
-        # fsGroupChangePolicy: Always
+        fsGroup: 1000
         supplementalGroups: []
         sysctls: []
       initContainers:
+        - name: migrate-local-media
+          image: "docker.io/beclab/busybox:1.37"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+          command: ["sh", "-ec"]
+          args:
+            - |
+              # Publish only a complete copy. Preserve the original for rollback.
+              cd /media
+              for item in staging current .publishing .migrated; do test ! -L "$item"; done
+              if [ -f .migrated ]; then test -d current; exit 0; fi
+              # A rename succeeded if the staged directory disappeared after we recorded intent.
+              if [ -f .publishing ] && [ ! -e staging ] && [ -d current ]; then
+                mv .publishing .migrated
+                exit 0
+              fi
+              # Clear intent before resetting the private scratch directory. Never replace live data.
+              if [ -e current ]; then rmdir current; fi
+              rm -f .publishing
+              rm -rf staging
+              test -r /legacy && test -x /legacy || { echo "Cannot read legacy media"; exit 1; }
+              # The previous LinuxServer init added a self-link named system.
+              mkdir staging
+              for item in /legacy/* /legacy/.[!.]* /legacy/..?*; do
+                if [ "$item" = /legacy/system ] && [ "$(readlink "$item")" = /config/mastodon/public/system ]; then
+                  echo "Ignoring the legacy system link"
+                  continue
+                fi
+                if [ -L "$item" ]; then echo "Unexpected media link"; exit 1; fi
+                [ -e "$item" ] || continue
+                find "$item" -type l > /tmp/links
+                if [ -s /tmp/links ]; then echo "Nested media link"; exit 1; fi
+                cp -R "$item" staging/
+              done
+              touch .publishing
+              mv staging current
+              mv .publishing .migrated
+          volumeMounts:
+            - name: legacy-media
+              mountPath: /legacy
+              readOnly: true
+            - name: system-data
+              mountPath: /media
+        - name: prepare-rails
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+          image: "docker.io/linuxserver/mastodon:4.7.1"
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              mkdir -p /runtime/config /runtime/tmp /runtime/log /runtime/home
+              cp -R /app/www/config/. /runtime/config/
+          volumeMounts:
+            - name: rails-runtime
+              mountPath: /runtime
         # Wait for basic services to be ready first (parallel wait, not dependent on asset precompilation)
         - name: wait-for-redis
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
           image: "docker.io/beclab/wait-for:0.1.0"
           args:
             - '-it'
@@ -62,6 +126,11 @@ spec:
           terminationMessagePolicy: File
           imagePullPolicy: IfNotPresent
         - name: wait-for-db
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
           image: "docker.io/beclab/wait-for:0.1.0"
           args:
             - '-it'
@@ -72,6 +141,11 @@ spec:
           terminationMessagePolicy: File
           imagePullPolicy: IfNotPresent
         - name: wait-for-s3
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
           image: "docker.io/beclab/wait-for:0.1.0"
           args:
             - '-it'
@@ -82,10 +156,13 @@ spec:
           terminationMessagePolicy: File
           imagePullPolicy: IfNotPresent
         - name: prepare-tmp-dir
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
           image: "docker.io/beclab/aboveos-busybox:1.37.0"
           imagePullPolicy: IfNotPresent
-          securityContext:
-            runAsUser: 0
           command:
             - sh
             - -c
@@ -102,6 +179,11 @@ spec:
               mountPath: /tmp
             # Wait for Elasticsearch (using smart health check, wait for cluster status to be yellow or green)
         - name: wait-for-elasticsearch
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
           image: "beclab/curlimages-curl:8.8.0"
           command:
             - /bin/sh
@@ -135,13 +217,15 @@ spec:
               cpu: "3"
               memory: 4Gi
           securityContext:
-            allowPrivilegeEscalation: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
             privileged: false
             readOnlyRootFilesystem: false
             seLinuxOptions: {}
             seccompProfile:
               type: RuntimeDefault
-          # LinuxServer.io image uses default /init entrypoint
           # Image automatically handles asset precompilation and startup logic
           # Only need to control startup mode via environment variable MASTODON_MODE=web
           # Let image use default behavior, it will automatically handle asset precompilation
@@ -152,17 +236,20 @@ spec:
               # Copy initializer files
               mkdir -p /app/www/config/initializers
               cp /config/initializers/*.rb /app/www/config/initializers/ 2>/dev/null || true
-              # Use image's default startup method
-              exec /init
+              cd /app/www
+              exec bundle exec rails s -p 3000 -b 0.0.0.0
           env:
             # LinuxServer.io image doesn't use BITNAMI_DEBUG, but keep it just in case
             # - name: BITNAMI_DEBUG
             #   value: "false"
-            # LinuxServer.io image controls running user via PUID/PGID, set to 0 to run as root
+            - name: HOME
+              value: /config
+            - name: RAILS_LOG_TO_STDOUT
+              value: "true"
             - name: PUID
-              value: "0"
+              value: "1000"
             - name: PGID
-              value: "0"
+              value: "1000"
             # LinuxServer.io image controls startup mode via environment variables
             - name: MASTODON_MODE
               value: "web"
@@ -326,6 +413,18 @@ spec:
             successThreshold: 1
             timeoutSeconds: 10
           volumeMounts:
+            - name: rails-runtime
+              mountPath: /app/www/config
+              subPath: config
+            - name: rails-runtime
+              mountPath: /app/www/log
+              subPath: log
+            - name: rails-runtime
+              mountPath: /app/www/tmp
+              subPath: tmp
+            - name: rails-runtime
+              mountPath: /config
+              subPath: home
             - name: empty-dir
               mountPath: /tmp
               subPath: tmp-dir
@@ -333,13 +432,20 @@ spec:
               mountPath: /config/initializers
             - name: system-data
               mountPath: /app/www/public/system
+              subPath: current
       volumes:
-          - name: empty-dir
-            emptyDir: {}
-          - name: initializers
-            configMap:
-              name: mastodon-initializers
-          - name: system-data
-            hostPath:
-              path: '{{ .Values.userspace.appData }}/mastodon/system'
-              type: DirectoryOrCreate
+        - name: legacy-media
+          hostPath:
+            path: '{{ .Values.userspace.appData }}/mastodon/system'
+            type: DirectoryOrCreate
+        - name: rails-runtime
+          emptyDir: {}
+        - name: empty-dir
+          emptyDir: {}
+        - name: initializers
+          configMap:
+            name: mastodon-initializers
+        - name: system-data
+          hostPath:
+            path: '{{ .Values.userspace.appData }}/mastodon/media-rootless'
+            type: DirectoryOrCreate
