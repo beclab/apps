@@ -18,9 +18,99 @@ spec:
       labels:
         app: komga
     spec:
+      initContainers:
+        - name: migrate-komga-media
+          image: docker.io/library/python:3.12.12-slim-bookworm
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          command: ["python3", "-I", "-B", "-S", "-c"]
+          args:
+            - |
+              {{- .Files.Get "migrate-media.py" | nindent 14 }}
+          volumeMounts:
+            - name: private-storage
+              mountPath: /private
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+        - name: migrate-komga-data
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          command:
+            - sh
+            - -ec
+            - |
+              # Recreate strategy keeps SQLite closed. Copy each legacy file
+              # next to its original and verify it before the atomic rename.
+              cd /config
+              umask 077
+              migrate_file() {
+                [ ! -L "$1" ] || exit 1
+                [ -e "$1" ] || return 0
+                [ -w "$1" ] && return 0
+                [ -f "$1" ] && [ "$(stat -c %u:%h "$1")" = 0:1 ] || exit 1
+                tmp=$(mktemp "$1.migrate.XXXXXX")
+                trap 'rm -f "$tmp"' EXIT
+                cat "$1" > "$tmp"
+                cmp "$1" "$tmp"
+                mv -f "$tmp" "$1"
+                trap - EXIT
+              }
+              for db in database.sqlite sessions.sqlite tasks.sqlite; do
+                for suffix in '' -journal -wal -shm; do
+                  migrate_file "$db$suffix"
+                done
+              done
+              migrate_file logs/komga.log
+              # Preserve the existing Lucene segments and writer lock across UID changes.
+              # Recreate keeps the index closed. Only replace read-only legacy files.
+              for file in lucene/*; do
+                [ -f "$file" ] || continue
+                migrate_file "$file"
+              done
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            # Olares prepares these existing writable directories for UID 1000.
+            - name: config
+              mountPath: /config/logs
+              subPath: logs
+            - name: config
+              mountPath: /config/lucene
+              subPath: lucene
+            - name: config
+              mountPath: /config/fonts
+              subPath: fonts
+          resources:
+            requests:
+              cpu: 10m
+              memory: 8Mi
+            limits:
+              cpu: 250m
+              memory: 32Mi
       containers:
         - name: komga
           image: "docker.io/gotson/komga:1.30.0"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
           ports:
             - containerPort: 25600
           env:
@@ -54,6 +144,10 @@ spec:
             - name: external
               mountPath: /external              
       volumes:
+        - name: private-storage
+          hostPath:
+            path: "{{ .Values.userspace.appData }}"
+            type: DirectoryOrCreate
         - name: config
           hostPath:
             {{- if .Values.sysVersion }}
