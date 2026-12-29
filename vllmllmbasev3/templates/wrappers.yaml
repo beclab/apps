@@ -41,11 +41,47 @@ data:
     args = f"{args} --gpu-memory-utilization {target:.4f}".strip()
 
     print(
-        f"Spark pod memory {pod_mib}Mi vs CUDA pool {total / (1024 ** 3):.2f}GiB: "
+        f"GPU budget {pod_mib}Mi vs visible pool {total / (1024 ** 3):.2f}GiB: "
         f"--gpu-memory-utilization {old or '<unset>'} -> {target:.4f}",
         file=sys.stderr,
     )
     print(args)
+  spark_mem.py: |
+    """Build a private import overlay for vLLM 0.35 on DGX Spark."""
+    from importlib.util import find_spec
+    from pathlib import Path
+    import ast
+    import sys
+
+    pkg = Path(find_spec("vllm").origin).resolve().parent
+    out = Path(sys.argv[1]) / "vllm"
+    source = (pkg / "utils/mem_utils.py").read_text(encoding="utf-8")
+    # Keep torch's free/total pair. In GB10 containers the host-wide psutil
+    # estimate can exceed the CUDA allocation budget. Match just this override.
+    func = next((node for node in ast.parse(source).body
+                 if isinstance(node, ast.FunctionDef) and node.name == "device_memory_info"), None)
+    matches = []
+    if func:
+        for branch in func.body:
+            if isinstance(branch, ast.If) and "current_platform.is_integrated_gpu(" in ast.unparse(branch.test):
+                matches.extend(stmt for stmt in branch.body if isinstance(stmt, ast.Assign)
+                               and ast.unparse(stmt) == "free_memory = psutil.virtual_memory().available")
+    if len(matches) != 1 or "torch.accelerator.get_memory_info(" not in ast.unparse(func):
+        sys.exit("GB10: unsupported vLLM device_memory_info; check the pinned image before starting")
+    stmt = matches[0]
+    lines = source.splitlines(keepends=True)
+    lines[stmt.lineno - 1:stmt.end_lineno] = [" " * stmt.col_offset + "pass  # keep CUDA free memory\n"]
+    patched = "".join(lines)
+    compile(patched, "mem_utils.py", "exec")
+
+    # Link package siblings, including native extensions. Never link the
+    # original bytecode cache or write to the image or shared model cache.
+    for directory, target, skip in ((pkg, out, "utils"), (pkg / "utils", out / "utils", "mem_utils.py")):
+        target.mkdir()
+        for entry in directory.iterdir():
+            if entry.name not in (skip, "__pycache__"):
+                (target / entry.name).symlink_to(entry)
+    (out / "utils/mem_utils.py").write_text(patched, encoding="utf-8")
   vllm.sh: |
     #!/bin/sh
     # Waits for llm-init's sentinel, then starts vLLM's OpenAI server with
@@ -60,7 +96,7 @@ data:
     # between them - so waiting here is the normal path.
     WRAPPER_COMMON=${WRAPPER_COMMON:-"$(dirname "$0")/common.sh"}
     # Shared storage can briefly report a file that cannot yet be opened.
-    _common_copy=$(mktemp "${TMPDIR:-/tmp}/vllm-common.XXXXXX")
+    _common_copy=$(mktemp "${TMPDIR:-/tmp}/llm-common.XXXXXX")
     _wc=0
     while ! cp "$WRAPPER_COMMON" "$_common_copy" 2>/dev/null; do
         if [ "$_wc" -ge "${WRAPPER_COMMON_WAIT:-3600}" ]; then
@@ -76,50 +112,25 @@ data:
     rm -f "$_common_copy"
     unset _wc _common_copy
 
-    # DGX Spark (GB10 unified memory): disable vLLM's UMA free-memory override so
-    # cudaMemGetInfo is used (legacy charts cleared shared_sysmem_device_mem_sms;
-    # v0.20+ uses is_integrated_gpu instead).
+    # Both the API server and spawned workers must resolve the same module.
     patch_spark_mem_utils() {
         [ "${VLLM_PATCH_SPARK_MEM_UTILS:-}" = "true" ] || return 0
-        _MEM_UTILS=$(python3 -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("vllm").origin).parent / "utils/mem_utils.py")')
-        if [ ! -f "$_MEM_UTILS" ]; then
-            log "WARN: $_MEM_UTILS missing, Spark mem_utils patch skipped"
-            return 0
-        fi
-        if grep -q 'spark-patched' "$_MEM_UTILS" || grep -q 'shared_sysmem_device_mem_sms = ()' "$_MEM_UTILS"; then
-            log "mem_utils.py already Spark-patched"
-            return 0
-        fi
-        if grep -q 'shared_sysmem_device_mem_sms = ' "$_MEM_UTILS"; then
-            sed -i 's/shared_sysmem_device_mem_sms = .*$/shared_sysmem_device_mem_sms = ()/' "$_MEM_UTILS"
-            if grep -q 'shared_sysmem_device_mem_sms = ()' "$_MEM_UTILS"; then
-                log "patched mem_utils.py (shared_sysmem_device_mem_sms cleared)"
-            else
-                log "WARN: Spark mem_utils patch failed (shared_sysmem_device_mem_sms unchanged)"
-            fi
-        elif grep -Fq 'if current_platform.is_integrated_gpu(index) and not (' "$_MEM_UTILS"; then
-            # Keep the CUDA free-memory result in v0.35's device_memory_info.
-            sed -i '/^def device_memory_info(/,/^    return free_memory, total_memory/s/^        free_memory = psutil\.virtual_memory()\.available$/        pass  # spark-patched/' "$_MEM_UTILS"
-            grep -q 'spark-patched' "$_MEM_UTILS" || { log "Spark memory patch failed"; return 1; }
-        elif grep -q 'is_integrated_gpu(device.index)' "$_MEM_UTILS"; then
-            sed -i 's/if current_platform.is_integrated_gpu(device.index):/if False:  # spark-patched/' "$_MEM_UTILS"
-            if grep -q 'spark-patched' "$_MEM_UTILS"; then
-                log "patched mem_utils.py (is_integrated_gpu branch disabled)"
-            else
-                log "WARN: Spark mem_utils patch failed (is_integrated_gpu pattern unchanged)"
-            fi
-        else
-            log "WARN: no known Spark mem_utils pattern, patch skipped"
-        fi
+        _spark_dir=$(mktemp -d /tmp/vllm-spark.XXXXXXXX)
+        python3 /llm-init/wrappers/spark_mem.py "$_spark_dir"
+        export PYTHONSAFEPATH=1
+        export PYTHONPATH="$_spark_dir${PYTHONPATH:+:$PYTHONPATH}"
+        log "GB10: using CUDA free memory via private vLLM overlay"
     }
 
-    spark_tune_gpu_memory_utilization() {
-        [ "${VLLM_PATCH_SPARK_MEM_UTILS:-}" = "true" ] || return 0
-        [ "${VLLM_SPARK_AUTO_GPU_UTIL:-false}" = "true" ] || return 0
+    # Same tuner Spark uses: ENGINE_ARGS keeps --gpu-memory-utilization 0.9
+    # against the quota; this rewrites it to visible-pool * (quota/card) * 0.9
+    # when HIP/CUDA still sees the whole device (amd-gpu today; Spark when
+    # VLLM_SPARK_AUTO_GPU_UTIL=true).
+    tune_gpu_memory_utilization() {
         [ -n "${VLLM_POD_MEMORY_MIB:-}" ] || return 0
         _tune_script="/llm-init/wrappers/spark_tune_gpu_util.py"
         if [ ! -f "$_tune_script" ]; then
-            log "WARN: $_tune_script missing, Spark gpu util tune skipped"
+            log "WARN: $_tune_script missing, gpu util tune skipped"
             return 0
         fi
         _tune_log=$(mktemp)
@@ -133,6 +144,17 @@ data:
         if [ -n "${_new_args:-}" ]; then
             ENGINE_ARGS="$_new_args"
         fi
+    }
+
+    spark_tune_gpu_memory_utilization() {
+        [ "${VLLM_PATCH_SPARK_MEM_UTILS:-}" = "true" ] || return 0
+        [ "${VLLM_SPARK_AUTO_GPU_UTIL:-false}" = "true" ] || return 0
+        tune_gpu_memory_utilization
+    }
+
+    amd_tune_gpu_memory_utilization() {
+        [ "${OLARES_GPU_MODE:-}" = "amd-gpu" ] || return 0
+        tune_gpu_memory_utilization
     }
 
     looks_like_hf_repo_id() {
@@ -152,6 +174,39 @@ data:
         esac
     }
 
+    # RDNA4 / gfx1201 (R9700): AITER C++/ASM is off (VLLM_ROCM_USE_AITER=0),
+    # but vLLM FP8 still imports AITER Triton kernels that KeyError on gfx1201.
+    # Map the arch so those Triton paths compile; no-op if aiter is absent.
+    patch_rdna4_aiter_arch() {
+        [ "${OLARES_GPU_MODE:-}" = "amd-gpu" ] || return 0
+        python3 -c "import aiter.ops.triton.utils.arch_info as ai; ai._ARCH_TO_DEVICE.setdefault('gfx1201','MI350X'); ai._ARCH_TO_DEVICE.setdefault('gfx1200','MI350X')" >/dev/null 2>&1 || true
+    }
+
+    # Intel XPU image: libccl / Level Zero come from oneAPI setvars.
+    source_oneapi() {
+        [ "${OLARES_GPU_MODE:-}" = "intel-gpu" ] || return 0
+        if [ -f /opt/intel/oneapi/setvars.sh ]; then
+            log "sourcing oneAPI env: /opt/intel/oneapi/setvars.sh"
+            set +u
+            # shellcheck disable=SC1091
+            . /opt/intel/oneapi/setvars.sh --force >/dev/null 2>&1 || true
+            set -u
+        else
+            log "WARN: /opt/intel/oneapi/setvars.sh missing; continuing without oneAPI env"
+        fi
+    }
+
+    # Intel XPU: xpu_kernels may JIT bf16 SYCL paths some Arc SKUs lack.
+    # Native RMSNorm is the proven fallback. Skip if the user already set it.
+    append_intel_xe1_compat() {
+        [ "${OLARES_GPU_MODE:-}" = "intel-gpu" ] || return 0
+        case " ${ENGINE_ARGS:-} " in
+            *" --ir-op-priority.rms_norm="*|*" --ir-op-priority.fused_add_rms_norm="*) return 0 ;;
+        esac
+        ENGINE_ARGS="${ENGINE_ARGS:-} --ir-op-priority.fused_add_rms_norm=native --ir-op-priority.rms_norm=native"
+        ENGINE_ARGS=$(printf '%s' "$ENGINE_ARGS" | sed 's/^[[:space:]]*//')
+    }
+
     wait_for_sentinel
     wait_for_engine_args_handoff
 
@@ -161,6 +216,8 @@ data:
     fi
 
     patch_spark_mem_utils
+    patch_rdna4_aiter_arch
+    source_oneapi
 
     run_vllm() {
         load_engine_args_from_handoff
@@ -171,6 +228,8 @@ data:
         # Re-tuned on every launch: the card's engine_args may set a different
         # --gpu-memory-utilization than the one this pod can actually afford.
         spark_tune_gpu_memory_utilization
+        amd_tune_gpu_memory_utilization
+        append_intel_xe1_compat
         log "starting vLLM with model=$MODEL_NAME args=${ENGINE_ARGS:-<empty>}"
         # shellcheck disable=SC2086  # intentional word-splitting of ENGINE_ARGS
         exec python3 -m vllm.entrypoints.openai.api_server \
