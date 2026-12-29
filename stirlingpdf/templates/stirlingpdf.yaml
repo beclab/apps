@@ -29,6 +29,25 @@ spec:
       containers:
         - image: docker.io/stirlingtools/stirling-pdf:3.0.0-fat
           name: stirlingpdf
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          # Keep both image startup scripts. UID 1000 cannot install diagnostic
+          # links or merge mounted OCR data into the image's system directories.
+          command: ["tini", "--", "/bin/bash", "-ec"]
+          args:
+            - |
+              runtime=$(mktemp -d /tmp/stirling-init.XXXXXXXX)
+              export PATH="$runtime:$PATH"
+              sed "s|/usr/local/bin|$runtime|g" /scripts/init-without-ocr.sh > "$runtime/init-without-ocr.sh"
+              chmod 700 "$runtime/init-without-ocr.sh"
+              tessdata=/usr/share/tesseract-ocr/5/tessdata
+              cp -R "$tessdata" "$runtime/tessdata"
+              sed -e "s|/scripts/init-without-ocr.sh|$runtime/init-without-ocr.sh|" \
+                  -e "s|$tessdata|$runtime/tessdata|g" /scripts/init.sh > "$runtime/init.sh"
+              exec /bin/bash "$runtime/init.sh"
           ports:
             - containerPort: 8080
           env:
@@ -70,6 +89,14 @@ spec:
               cpu: 1000m
               memory: 4Gi
           volumeMounts:
+            - name: font-cache
+              mountPath: /var/cache/fontconfig
+            - mountPath: /home/stirlingpdfuser
+              name: user-home
+            - mountPath: /tmp/stirling-pdf
+              name: runtime-files
+            - mountPath: /opt/stirling-engine/data
+              name: engine-workspace
             - mountPath: /usr/share/tessdata
               name: training-data
             - mountPath: /configs
@@ -103,6 +130,14 @@ spec:
             timeoutSeconds: 5
 
       volumes:
+        - name: font-cache
+          emptyDir: {}
+        - name: user-home
+          emptyDir: {}
+        - name: runtime-files
+          emptyDir: {}
+        - name: engine-workspace
+          emptyDir: {}
         - name: training-data
           hostPath:
             type: DirectoryOrCreate
