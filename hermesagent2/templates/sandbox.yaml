@@ -1,0 +1,231 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: sandbox-ssh, namespace: "{{ .Release.Namespace }}"}
+data:
+  sandbox-path.sh: |
+    # Login shells reset the PATH set by sshd.
+    export PATH="$PATH:/home/sandbox/.local/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin"
+  sshd_config: |
+    Port 2222
+    PidFile /tmp/sshd.pid
+    HostKey /etc/ssh/sandbox_host.pub
+    HostKeyAgent /signer/agent.sock
+    AuthorizedKeysFile /etc/ssh/clients/authorized
+    AuthenticationMethods publickey
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    UsePAM no
+    PermitRootLogin no
+    AllowUsers sandbox
+    PermitUserEnvironment no
+    PermitUserRC no
+    DisableForwarding yes
+    X11Forwarding no
+    MaxSessions 12
+    MaxStartups 10:30:20
+    LoginGraceTime 15
+    ClientAliveInterval 60
+    ClientAliveCountMax 3
+    Subsystem sftp internal-sftp
+    SetEnv PATH=/usr/local/bin:/usr/bin:/bin:/home/sandbox/.local/bin:/home/linuxbrew/.linuxbrew/bin:/home/linuxbrew/.linuxbrew/sbin HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_TEMP=/home/sandbox/.brew-tmp PYTHONUSERBASE=/home/sandbox/.local PIP_ONLY_BINARY=:all: PIP_DISABLE_PIP_VERSION_CHECK=1 npm_config_prefix=/home/sandbox/.local npm_config_ignore_scripts=true npm_config_fund=false npm_config_audit=false OPENBLAS_NUM_THREADS=2 MPLBACKEND=Agg PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+---
+apiVersion: v1
+kind: Service
+metadata: {name: sandbox, namespace: "{{ .Release.Namespace }}"}
+spec:
+  selector: {app: sandbox}
+  ports: [{name: ssh, port: 2222, targetPort: 2222}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: sandbox, namespace: "{{ .Release.Namespace }}"}
+spec:
+  replicas: {{ .Values.workloads.sandbox.replicaCount }}
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: sandbox}}
+  template:
+    metadata:
+      labels: {app: sandbox}
+      annotations: {release: "{{ .Release.Revision }}", chart-version: "{{ .Chart.Version }}", "config.linkerd.io/opaque-ports": "2222"}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      initContainers:
+      - name: prepare
+        image: docker.io/beclab/harveyff-olares-agent-sandbox:3.10.0-hermes@sha256:df3310d1e8ab72dffdc283d1fe7c5e785e0b0f9883875ce3b579c546770b93cd
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 10000
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities: {drop: [ALL]}
+          seccompProfile: {type: RuntimeDefault}
+        command: [sh, -ec]
+        args:
+        - |
+          umask 077
+          test "$(stat -c %u /data)" = "$(id -u)"
+          chmod 700 /data
+          test ! -L /data/workspace
+          mkdir -p /data/workspace
+          # Do not mask or overwrite any path in a pre-existing SSH workspace.
+          if ! test -e /data/workspace/imported && ! test -L /data/workspace/imported; then
+            ln -s /opt/data/live /data/workspace/imported
+          fi
+          test ! -L /data/brew
+          mkdir -p -m 700 /data/brew
+          test ! -L /host/server
+          chmod 700 /host
+          if ! test -s /host/server; then
+            ssh-keygen -q -t ed25519 -N '' -C sandbox -f /tmp/server
+            cp /tmp/server /host/.new
+            mv /host/.new /host/server
+          fi
+          chmod 600 /host/server
+          ssh-keygen -y -f /host/server > /public/host.pub
+          # Either Pod can mount this directory last and reset its group.
+          # Match the receive init container before publishing the host key.
+          test "$(stat -c %u /trust)" = "$(id -u)"
+          chgrp 10000 /trust
+          chmod 770 /trust
+          rm -f /trust/.host-pub.tmp
+          cp /public/host.pub /trust/.host-pub.tmp
+          chmod 644 /trust/.host-pub.tmp
+          mv /trust/.host-pub.tmp /trust/host.pub
+          mkdir -p -m 700 /public/clients
+          awk -F: '$3!=1000' /etc/passwd > /public/passwd
+          echo 'sandbox:x:1000:1000::/home/sandbox:/bin/bash' >> /public/passwd
+          chmod 644 /public/passwd
+        volumeMounts:
+        - {name: host, mountPath: /host}
+        - {name: trust, mountPath: /trust}
+        - {name: public, mountPath: /public}
+        - {name: home, mountPath: /data}
+        - {name: init-tmp, mountPath: /tmp}
+      containers:
+      - name: signer
+        image: docker.io/beclab/harveyff-olares-agent-sandbox:3.10.0-hermes@sha256:df3310d1e8ab72dffdc283d1fe7c5e785e0b0f9883875ce3b579c546770b93cd
+        securityContext: &restricted
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          readOnlyRootFilesystem: true
+          allowPrivilegeEscalation: false
+          capabilities: {drop: [ALL]}
+          seccompProfile: {type: RuntimeDefault}
+        command: [sh, -ec]
+        args:
+        - |
+          umask 077
+          export SSH_AUTH_SOCK=/signer/agent.sock
+          rm -f "$SSH_AUTH_SOCK"
+          ssh-agent -D -a "$SSH_AUTH_SOCK" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' TERM INT EXIT
+          for i in $(seq 1 80); do test ! -S "$SSH_AUTH_SOCK" || break; sleep .1; done
+          ssh-add - < /host/server
+          # Publish a sanitized key on rotation, without restarting sshd.
+          # Missing or invalid input revokes access. The executor has no write mount here.
+          last=""
+          while kill -0 "$pid" 2>/dev/null; do
+            stamp=$(stat -c '%i:%y:%s' /trust/client.pub 2>/dev/null || echo absent)
+            if [ "$stamp" = "$last" ]; then sleep 3; continue; fi
+            last=$stamp
+            if test -f /trust/client.pub && test ! -L /trust/client.pub &&
+               test "$(stat -c %s /trust/client.pub)" -le 256 &&
+               awk '$1=="ssh-ed25519" && $2 ~ /^[A-Za-z0-9+\/=]+$/ && NF<=3 { print $1, $2; ok++ } END { if (ok!=1 || NR!=1) exit 1 }' /trust/client.pub > /clients/.next; then
+              if cmp -s /clients/.next /clients/authorized; then
+                rm -f /clients/.next
+              else
+                mv /clients/.next /clients/authorized
+              fi
+            else
+              rm -f /clients/.next /clients/authorized
+            fi
+            sleep 3
+          done
+          wait "$pid"
+        readinessProbe: &signerStatus
+          exec: {command: ["sh","-c","SSH_AUTH_SOCK=/signer/agent.sock ssh-add -l >/dev/null"]}
+          periodSeconds: 15
+          timeoutSeconds: 3
+        livenessProbe: *signerStatus
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {cpu: 100m, memory: 64Mi}
+        volumeMounts:
+        - {name: host, mountPath: /host, readOnly: true}
+        - {name: socket, mountPath: /signer}
+        - {name: trust, mountPath: /trust, readOnly: true}
+        - {name: public, mountPath: /clients, subPath: clients}
+      - name: executor
+        image: docker.io/beclab/harveyff-olares-agent-sandbox:3.10.0-hermes@sha256:df3310d1e8ab72dffdc283d1fe7c5e785e0b0f9883875ce3b579c546770b93cd
+        securityContext: *restricted
+        workingDir: /home/sandbox
+        command: [sh, -ec]
+        args:
+        - |
+          # Only the executor seeds the persistent Linuxbrew prefix. SSH can run without it.
+          if ! (test ! -L /home/sandbox/.brew-tmp &&
+                mkdir -p -m 700 /home/sandbox/.brew-tmp &&
+                /usr/local/bin/python3 -IB /opt/homebrew-seed/init.py); then
+            echo "Homebrew initialization failed. Check sandbox/brew/ and available disk space." >&2
+          fi
+          for i in $(seq 1 100); do
+            if SSH_AUTH_SOCK=/signer/agent.sock ssh-add -T /etc/ssh/sandbox_host.pub 2>/dev/null; then
+              exec /usr/sbin/sshd -D -e -f /etc/ssh/sshd_config
+            fi
+            sleep .2
+          done
+          echo "SSH host key signer unavailable" >&2
+          exit 1
+        ports: [{name: ssh, containerPort: 2222}]
+        readinessProbe: {tcpSocket: {port: ssh}, periodSeconds: 10}
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {cpu: '2', memory: 2Gi}
+        volumeMounts:
+        - {name: socket, mountPath: /signer, readOnly: true}
+        - {name: sshd, mountPath: /etc/profile.d/olares-sandbox.sh, subPath: sandbox-path.sh, readOnly: true}
+        - {name: sshd, mountPath: /etc/ssh/sshd_config, subPath: sshd_config, readOnly: true}
+        - {name: public, mountPath: /etc/ssh/sandbox_host.pub, subPath: host.pub, readOnly: true}
+        - {name: public, mountPath: /etc/ssh/clients, subPath: clients, readOnly: true}
+        - {name: public, mountPath: /etc/passwd, subPath: passwd, readOnly: true}
+        - {name: published, mountPath: /opt/data, readOnly: true}
+        - {name: home, mountPath: /home/sandbox}
+        - {name: home, mountPath: /home/linuxbrew, subPath: brew}
+        - {name: tmp, mountPath: /tmp}
+        {{- if eq (toString (index (.Values.olaresEnv | default dict) "ALLOW_HOME_DIR_ACCESS")) "true" }}
+        - {name: user-home, mountPath: /home/userdata/home/}
+        {{- end }}
+        {{- if eq (toString (index (.Values.olaresEnv | default dict) "ALLOW_EXTERNAL_DIR_ACCESS")) "true" }}
+        - {name: user-external, mountPath: /home/userdata/external/}
+        {{- end }}
+      volumes:
+      - name: sshd
+        configMap: {name: sandbox-ssh}
+      - name: published
+        hostPath: {path: "{{ .Values.userspace.appData }}/imported-files", type: DirectoryOrCreate}
+      - name: home
+        hostPath: {path: "{{ .Values.userspace.appData }}/sandbox", type: DirectoryOrCreate}
+      - name: public
+        emptyDir: {medium: Memory, sizeLimit: 1Mi}
+      - name: socket
+        emptyDir: {medium: Memory, sizeLimit: 1Mi}
+      - name: init-tmp
+        emptyDir: {medium: Memory, sizeLimit: 1Mi}
+      - name: tmp
+        emptyDir: {sizeLimit: 256Mi}
+      - name: host
+        hostPath: {path: "{{ .Values.userspace.appData }}/identity", type: DirectoryOrCreate}
+      - name: trust
+        hostPath: {path: "{{ .Values.userspace.appData }}/ssh-public", type: DirectoryOrCreate}
+      {{- if eq (toString (index (.Values.olaresEnv | default dict) "ALLOW_HOME_DIR_ACCESS")) "true" }}
+      - name: user-home
+        hostPath: {path: "{{ .Values.userspace.userData }}", type: DirectoryOrCreate}
+      {{- end }}
+      {{- if eq (toString (index (.Values.olaresEnv | default dict) "ALLOW_EXTERNAL_DIR_ACCESS")) "true" }}
+      - name: user-external
+        hostPath: {path: "{{ .Values.sharedlib }}", type: DirectoryOrCreate}
+      {{- end }}
