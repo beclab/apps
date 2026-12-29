@@ -1,4 +1,25 @@
-﻿apiVersion: apps/v1
+{{- /* Reinstall isolates cached credentials. Upgrades must reuse the actual queue directory. */ -}}
+{{- $base := printf "%s/data/" .Values.userspace.appData -}}
+{{- $redisDir := "" -}}
+{{- if .Release.IsInstall -}}
+  {{- $redisDir = printf "redis-%s" (randAlphaNum 16 | lower) -}}
+{{- else -}}
+  {{- $existing := lookup "apps/v1" "Deployment" .Release.Namespace (printf "%s-redis" .Release.Name) -}}
+  {{- /* Offline renderers have no live objects and render revision 0 or 1. Never select a real queue there. */ -}}
+  {{- if and (not $existing) (le (int .Release.Revision) 1) -}}
+    {{- $redisDir = "redis-unresolved" -}}
+  {{- else -}}
+  {{- if not $existing }}{{ fail "Missing Langfuse Redis Deployment. Restore it before upgrading." }}{{ end -}}
+  {{- range $volume := $existing.spec.template.spec.volumes -}}
+    {{- if eq $volume.name "data" -}}
+      {{- $path := ($volume.hostPath | default dict).path | default "" -}}
+      {{- if hasPrefix $base $path }}{{ $redisDir = trimPrefix $base $path }}{{ end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (regexMatch "^redis(-[a-z0-9]{16})?$" $redisDir) }}{{ fail "Cannot verify Langfuse Redis data path. Restore the original data volume before upgrading." }}{{ end -}}
+  {{- end -}}
+{{- end }}
+apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ .Release.Name }}-redis
@@ -58,13 +79,6 @@ spec:
       volumes:
         - name: data
           hostPath:
-            {{- if .Values.sysVersion }}
-              {{- if semverCompare ">=1.12.3-0" (toString .Values.sysVersion) }}
-            path: "{{ .Values.userspace.appData }}/data/redis"
-              {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/data/redis"
-              {{- end }}
-            {{- else }}
-            path: "{{ .Values.userspace.appData }}/{{ .Release.Name }}/data/redis"
-            {{- end }}
-            type: DirectoryOrCreate
+            path: {{ printf "%s%s" $base $redisDir | quote }}
+            # Olares can reconcile the release before the first Redis Pod creates its directory.
+            type: {{ if eq $redisDir "redis-unresolved" }}Directory{{ else }}DirectoryOrCreate{{ end }}

@@ -285,51 +285,6 @@ spec:
       port: 9003
       targetPort: 9003
 
-# Create bucket `langfuse` once MinIO is up.
-# Skip when replicaCount is 0 (app stop): a new Job named with
-# Release.Revision would loop forever waiting for scaled-down MinIO.
-{{- if gt (int .Values.workloads.minio.replicaCount) 0 }}
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: minio-make-bucket-{{ .Release.Revision }}
-  namespace: {{ .Release.Namespace }}
-spec:
-  ttlSecondsAfterFinished: 100
-  template:
-    metadata:
-      labels:
-        job: minio-make-bucket
-        gateway.olares.io/shared-caller-outbound: "false"
-      annotations:
-        linkerd.io/inject: disabled
-    spec:
-      restartPolicy: OnFailure
-      containers:
-        - name: mc
-          securityContext:
-            runAsUser: 1000
-            runAsGroup: 1000
-            runAsNonRoot: true
-            allowPrivilegeEscalation: false
-            capabilities:
-              drop: ["ALL"]
-          image: "docker.io/beclab/minio-mc:RELEASE.2025-07-16T15-35-03Z"
-          env:
-            - name: MC_CONFIG_DIR
-              value: /tmp/mc
-            - name: MINIO_ROOT_USER
-              valueFrom: { secretKeyRef: { name: langfuse-secrets, key: MINIO_ROOT_USER } }
-            - name: MINIO_ROOT_PASSWORD
-              valueFrom: { secretKeyRef: { name: langfuse-secrets, key: MINIO_ROOT_PASSWORD } }
-          command:
-            - /bin/sh
-            - -c
-            - >-
-              until (mc alias set local http://minio:9002 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" && mc mb -p local/langfuse); do echo waiting for minio; sleep 2; done; echo done;
-{{- end }}
-
 # ==========================
 # Langfuse Web (UI & API)
 # ==========================
@@ -348,6 +303,13 @@ spec:
     metadata:
       labels: { app: langfuse }
     spec:
+      volumes:
+        # Olares discovers private data on the app-named Deployment during uninstall.
+        # Leave the volume unmounted so the web container cannot access backend files.
+        - name: app-data-root
+          hostPath:
+            path: "{{ .Values.userspace.appData }}"
+            type: DirectoryOrCreate
       enableServiceLinks: false
       initContainers:
         - name: check-ready
@@ -367,8 +329,41 @@ spec:
           terminationMessagePath: /dev/termination-log
           terminationMessagePolicy: File
           imagePullPolicy: IfNotPresent
+        # Create the bucket before the first trace is ingested. Existing objects are untouched.
+        - name: ensure-bucket
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: "docker.io/beclab/minio-mc:RELEASE.2025-07-16T15-35-03Z"
+          env:
+            - name: MC_CONFIG_DIR
+              value: /tmp/mc
+            - name: MINIO_ROOT_USER
+              valueFrom: { secretKeyRef: { name: langfuse-secrets, key: MINIO_ROOT_USER } }
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom: { secretKeyRef: { name: langfuse-secrets, key: MINIO_ROOT_PASSWORD } }
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              until mc alias set local http://minio:9002 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD"; do
+                echo "Waiting for MinIO"
+                sleep 2
+              done
+              mc mb --ignore-existing local/langfuse
       containers:
         - name: web
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "langfuse/langfuse:4.30.0"
           imagePullPolicy: IfNotPresent
           ports:
@@ -555,6 +550,13 @@ spec:
           imagePullPolicy: IfNotPresent
       containers:
         - name: worker
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "langfuse/langfuse-worker:4.30.0"
           imagePullPolicy: IfNotPresent
           ports:
