@@ -1,0 +1,55 @@
+{{- if and .Release.IsUpgrade (eq (int (index .Values.workloads "nofx-backend").replicaCount) 0) }}
+{{- $backend := lookup "apps/v1" "Deployment" .Release.Namespace "nofx-backend" }}
+{{- $prev := lookup "v1" "Secret" .Release.Namespace "nofx-backend-env" }}
+{{- if and $backend (eq (int $backend.spec.replicas) 0) (not (index ($backend.metadata.labels | default dict) "nofx-key-storage")) $prev (index $prev.data "DATA_ENCRYPTION_KEY") }}
+# Save the legacy Secret while the backend is stopped. Startup also verifies it.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: nofx-save-data-key
+  namespace: {{ .Release.Namespace }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 60
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: save-data-key
+          image: "docker.io/beclab/aboveos-bitnami-openresty:1.25.3-2"
+          command:
+            - sh
+            - -ec
+            - |
+              id -u
+              : "${LEGACY_DATA_KEY:?missing legacy key}"
+              {{- include "nofx.dataKey" . | nindent 14 }}
+              echo "NOFX key and checksum persisted"
+          env:
+            - name: LEGACY_DATA_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: nofx-backend-env
+                  key: DATA_ENCRYPTION_KEY
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 100m, memory: 64Mi}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          hostPath:
+            path: {{ .Values.userspace.appData | quote }}
+            type: Directory
+{{- end }}
+{{- end }}
