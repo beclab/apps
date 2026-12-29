@@ -46,6 +46,42 @@ data:
         file=sys.stderr,
     )
     print(args)
+  spark_mem.py: |
+    """Build a private import overlay for vLLM 0.35 on DGX Spark."""
+    from importlib.util import find_spec
+    from pathlib import Path
+    import ast
+    import sys
+
+    pkg = Path(find_spec("vllm").origin).resolve().parent
+    out = Path(sys.argv[1]) / "vllm"
+    source = (pkg / "utils/mem_utils.py").read_text(encoding="utf-8")
+    # Keep torch's free/total pair. In GB10 containers the host-wide psutil
+    # estimate can exceed the CUDA allocation budget. Match just this override.
+    func = next((node for node in ast.parse(source).body
+                 if isinstance(node, ast.FunctionDef) and node.name == "device_memory_info"), None)
+    matches = []
+    if func:
+        for branch in func.body:
+            if isinstance(branch, ast.If) and "current_platform.is_integrated_gpu(" in ast.unparse(branch.test):
+                matches.extend(stmt for stmt in branch.body if isinstance(stmt, ast.Assign)
+                               and ast.unparse(stmt) == "free_memory = psutil.virtual_memory().available")
+    if len(matches) != 1 or "torch.accelerator.get_memory_info(" not in ast.unparse(func):
+        sys.exit("GB10: unsupported vLLM device_memory_info; check the pinned image before starting")
+    stmt = matches[0]
+    lines = source.splitlines(keepends=True)
+    lines[stmt.lineno - 1:stmt.end_lineno] = [" " * stmt.col_offset + "pass  # keep CUDA free memory\n"]
+    patched = "".join(lines)
+    compile(patched, "mem_utils.py", "exec")
+
+    # Link package siblings, including native extensions. Never link the
+    # original bytecode cache or write to the image or shared model cache.
+    for directory, target, skip in ((pkg, out, "utils"), (pkg / "utils", out / "utils", "mem_utils.py")):
+        target.mkdir()
+        for entry in directory.iterdir():
+            if entry.name not in (skip, "__pycache__"):
+                (target / entry.name).symlink_to(entry)
+    (out / "utils/mem_utils.py").write_text(patched, encoding="utf-8")
   vllm.sh: |
     #!/bin/sh
     # Waits for llm-init's sentinel, then starts vLLM's OpenAI server with
@@ -76,37 +112,14 @@ data:
     rm -f "$_common_copy"
     unset _wc _common_copy
 
-    # DGX Spark (GB10 unified memory): disable vLLM's UMA free-memory override so
-    # cudaMemGetInfo is used (legacy charts cleared shared_sysmem_device_mem_sms;
-    # v0.20+ uses is_integrated_gpu instead).
+    # Both the API server and spawned workers must resolve the same module.
     patch_spark_mem_utils() {
         [ "${VLLM_PATCH_SPARK_MEM_UTILS:-}" = "true" ] || return 0
-        _MEM_UTILS="/usr/local/lib/python3.12/dist-packages/vllm/utils/mem_utils.py"
-        if [ ! -f "$_MEM_UTILS" ]; then
-            log "WARN: $_MEM_UTILS missing, Spark mem_utils patch skipped"
-            return 0
-        fi
-        if grep -q 'spark-patched' "$_MEM_UTILS" || grep -q 'shared_sysmem_device_mem_sms = ()' "$_MEM_UTILS"; then
-            log "mem_utils.py already Spark-patched"
-            return 0
-        fi
-        if grep -q 'shared_sysmem_device_mem_sms = ' "$_MEM_UTILS"; then
-            sed -i 's/shared_sysmem_device_mem_sms = .*$/shared_sysmem_device_mem_sms = ()/' "$_MEM_UTILS"
-            if grep -q 'shared_sysmem_device_mem_sms = ()' "$_MEM_UTILS"; then
-                log "patched mem_utils.py (shared_sysmem_device_mem_sms cleared)"
-            else
-                log "WARN: Spark mem_utils patch failed (shared_sysmem_device_mem_sms unchanged)"
-            fi
-        elif grep -q 'is_integrated_gpu(device.index)' "$_MEM_UTILS"; then
-            sed -i 's/if current_platform.is_integrated_gpu(device.index):/if False:  # spark-patched/' "$_MEM_UTILS"
-            if grep -q 'spark-patched' "$_MEM_UTILS"; then
-                log "patched mem_utils.py (is_integrated_gpu branch disabled)"
-            else
-                log "WARN: Spark mem_utils patch failed (is_integrated_gpu pattern unchanged)"
-            fi
-        else
-            log "WARN: no known Spark mem_utils pattern, patch skipped"
-        fi
+        _spark_dir=$(mktemp -d /tmp/vllm-spark.XXXXXXXX)
+        python3 /llm-init/wrappers/spark_mem.py "$_spark_dir"
+        export PYTHONSAFEPATH=1
+        export PYTHONPATH="$_spark_dir${PYTHONPATH:+:$PYTHONPATH}"
+        log "GB10: using CUDA free memory via private vLLM overlay"
     }
 
     # Same tuner Spark uses: ENGINE_ARGS keeps --gpu-memory-utilization 0.9
