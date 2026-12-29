@@ -4,6 +4,7 @@ metadata:
   name: nofx-backend
   namespace: "{{ .Release.Namespace }}"
   labels:
+    nofx-key-storage: appdata
     io.kompose.service: nofx-backend
 spec:
   replicas: {{ (index .Values.workloads "nofx-backend").replicaCount }}
@@ -22,6 +23,13 @@ spec:
         # Same image:tag as templates/nginx (explicit tag; omitting tag defaults to :latest and breaks Olares mirrors).
         - name: init-rsa-env
           image: "docker.io/beclab/aboveos-bitnami-openresty:1.25.3-2"
+          env:
+            - name: LEGACY_DATA_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: nofx-backend-env
+                  key: DATA_ENCRYPTION_KEY
+                  optional: true
           command:
             - sh
             - "-c"
@@ -36,6 +44,7 @@ spec:
                 echo "init-rsa-env: openssl not found in image" >&2
                 exit 1
               fi
+              {{- include "nofx.dataKey" . | nindent 14 }}
               # Same encoding as https://github.com/NoFxAiOS/nofx/blob/main/install.sh (single line, \n escapes).
               # Multiline PEM in .env breaks godotenv / crypto; do not use echo here (can mangle backslashes).
               [ ! -L /data/.env ] || { echo "init-rsa-env: refusing symbolic link /data/.env" >&2; exit 1; }
@@ -79,14 +88,31 @@ spec:
               drop: ["ALL"]
       containers:
         - name: nofx-backend
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "docker.io/goai007/nofx-backend:20260617"
           imagePullPolicy: "IfNotPresent"
           ports:
             - containerPort: 8080
-          envFrom:
-            - secretRef:
-                name: nofx-backend-env
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              DATA_ENCRYPTION_KEY=$(cat /app/data/.data-encryption-key)
+              test -n "$DATA_ENCRYPTION_KEY"
+              export DATA_ENCRYPTION_KEY
+              exec ./nofx
           env:
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: nofx-backend-env
+                  key: JWT_SECRET
             - name: TZ
               value: "{{ .Values.timezone | default "Etc/UTC" }}"
             - name: AI_MAX_TOKENS
