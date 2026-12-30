@@ -61,7 +61,7 @@
 {{- $hfToken := $oe.HF_TOKEN | default "" -}}
 {{- /* Hy-MT2 supported languages (Tencent model card). zh → zh-Hans for MTran wire. */ -}}
 {{- $translateLanguages := $oe.TRANSLATE_LANGUAGES | default "zh-Hans,zh-Hant,en,fr,pt,es,ja,tr,ru,ar,ko,th,it,de,vi,ms,id,tl,hi,pl,cs,nl,km,my,fa,gu,ur,te,mr,he,bn,ta,uk,bo,kk,mn,ug,yue" -}}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 ---
 # llm-init Pod (no GPU). Downloads GGUF models, writes sentinel + model_path,
 # serves progress UI + OpenAI /v1/* proxy on :8090, reverse-proxies the engine
@@ -89,6 +89,10 @@ spec:
     spec:
       restartPolicy: Always
       volumes:
+        - name: legacy-run-state
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/llm-init-run/{{ .Release.Name }}"
+            type: DirectoryOrCreate
         - name: hf-cache
           hostPath:
             path: "{{ .Values.userspace.appCommon }}/huggingface"
@@ -98,47 +102,164 @@ spec:
             path: "{{ $runStateHostPath }}"
             type: DirectoryOrCreate
       initContainers:
-        # hostPath dirs are created root-owned; llm-init runs as UID 1000.
-        - name: init-chown
-          image: docker.io/beclab/aboveos-busybox:1.37.0
+        - name: migrate-run-state
+          image: docker.io/beclab/llm-init:v1.7.21
           command:
-            - sh
+            - python3
+            - -I
             - -c
-            - "mkdir -p /cache/hf/hub/.locks && chown -R 1000:1000 /cache/hf/hub /run/llm-init || true"
+            - |
+              import json
+              import os
+              import shutil
+              import stat
+              import sys
+              from pathlib import Path
+
+              src, dst = map(Path, sys.argv[1:])
+              spec = "model-spec.json"
+              stage = dst / ".hy-mt-copy"
+              ready = dst / ".hy-mt-publish"
+
+              def validate(path):
+                  if not stat.S_ISREG(path.lstat().st_mode):
+                      sys.exit("Expected a regular model card: " + str(path))
+                  with path.open("rb") as stream:
+                      card = json.load(stream)
+                  if not isinstance(card, dict) or not card:
+                      sys.exit("Invalid model card: " + str(path))
+
+              def copy_tree(source, target):
+                  for item in source.iterdir():
+                      if source == src and item.name == "wrappers":
+                          continue  # llm-init generates these executable helpers.
+                      out = target / item.name
+                      mode = item.lstat().st_mode
+                      if stat.S_ISDIR(mode):
+                          out.mkdir()
+                          copy_tree(item, out)
+                      elif stat.S_ISREG(mode):
+                          with item.open("rb") as reader, out.open("xb") as writer:
+                              shutil.copyfileobj(reader, writer)
+                      else:
+                          sys.exit("Unsupported legacy entry: " + str(item))
+
+              def publish(folder, target):
+                  for item in list(folder.iterdir()):
+                      if item == ready / spec:
+                          continue
+                      out = target / item.name
+                      if item.is_dir() and os.path.lexists(out):
+                          if not stat.S_ISDIR(out.lstat().st_mode):
+                              sys.exit("Unsafe Common directory: " + str(out))
+                          publish(item, out)
+                          item.rmdir()
+                      else:
+                          item.replace(out)
+
+              os.umask(0o077)
+              if not os.access(dst, os.R_OK | os.W_OK | os.X_OK):
+                  sys.exit("Cannot access Common runtime directory")
+              if os.path.lexists(dst / spec):
+                  if not stat.S_ISREG((dst / spec).lstat().st_mode):
+                      sys.exit("Expected a regular Common model card")
+                  # Existing cards belong to llm-init, even if they need repair.
+                  if os.path.lexists(ready) and not ready.is_symlink() and not list(ready.iterdir()):
+                      ready.rmdir()
+                  sys.exit(0)
+
+              # A partial copy is disposable. A complete snapshot can finish publishing
+              # after interruption, without mixing it with another version of Cache.
+              if not os.path.lexists(ready):
+                  if os.path.lexists(stage):
+                      shutil.rmtree(stage)
+                  names = {entry.name for entry in src.iterdir()}
+                  if spec not in names:
+                      sys.exit(0)
+                  if names.intersection({stage.name, ready.name}):
+                      sys.exit("Reserved migration names in Cache. Contact support.")
+                  stage.mkdir()
+                  copy_tree(src, stage)
+                  validate(stage / spec)
+                  stage.rename(ready)
+              if not stat.S_ISDIR(ready.lstat().st_mode):
+                  sys.exit("Unsafe pending migration directory")
+              validate(ready / spec)
+              publish(ready, dst)
+              (ready / spec).replace(dst / spec)
+              ready.rmdir()
+              print("Migrated Hy-MT runtime state to Common")
+            - /legacy-run-state
+            - /run/llm-init
           volumeMounts:
-            - name: hf-cache
-              mountPath: /cache/hf/hub
+            - name: legacy-run-state
+              mountPath: /legacy-run-state
+              readOnly: true
             - name: run-state
               mountPath: /run/llm-init
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 250m, memory: 128Mi}
         # Legacy installs (supports_translate + mode=chat) persist chat on
         # hostPath model-spec.json; disk wins over MODEL_MODE=translate env.
         # Patch mode before llm-init starts so /translate mounts immediately
         # even on llm-init v1.3.6 without overlayModeFromEnvSeed.
         - name: migrate-translate-mode
-          image: docker.io/beclab/aboveos-busybox:1.37.0
+          image: docker.io/beclab/llm-init:v1.7.21
           command:
-            - sh
+            - python3
+            - -I
             - -c
             - |
-              set -e
-              SPEC=/run/llm-init/model-spec.json
-              if [ ! -f "$SPEC" ]; then
-                exit 0
-              fi
-              if grep -qE '"mode"[[:space:]]*:[[:space:]]*"chat"' "$SPEC"; then
-                sed -i 's/"mode"[[:space:]]*:[[:space:]]*"chat"/"mode": "translate"/' "$SPEC"
-                echo "upgraded model-spec mode chat -> translate"
-              fi
-              chown 1000:1000 "$SPEC" || true
+              import json
+              import os
+              import stat
+              import sys
+              import tempfile
+              from pathlib import Path
+
+              path = Path(sys.argv[1])
+              try:
+                  if not stat.S_ISREG(path.lstat().st_mode):
+                      sys.exit("Expected a regular Common model card")
+                  card = json.loads(path.read_bytes())
+              except FileNotFoundError:
+                  sys.exit(0)
+              except (ValueError, PermissionError):
+                  print("Cannot read the existing card. Leaving it unchanged for llm-init.")
+                  sys.exit(0)
+              if isinstance(card, dict) and card.get("mode") == "chat":
+                  card["mode"] = "translate"
+                  with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                      tmp.write(json.dumps(card, ensure_ascii=False).encode())
+                  os.replace(tmp.name, path)
+            - /run/llm-init/model-spec.json
           volumeMounts:
             - name: run-state
               mountPath: /run/llm-init
           securityContext:
-            runAsUser: 0
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
       containers:
         - name: llm-init
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           # v1.3.6 is the first tag with MODEL_MODE=translate. It also defaults
           # to the stable LFS download path (hf_xet disabled unless
           # HF_ENABLE_XET=true); LFS streams each file to disk with a bounded
@@ -205,6 +326,9 @@ spec:
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
+            - name: hf-cache
+              mountPath: /cache/hf/hub/.locks
+              subPath: .locks
             - name: run-state
               mountPath: /run/llm-init
           resources:
