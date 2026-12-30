@@ -19,10 +19,15 @@
 {{- end -}}
 {{- $isCpuMode := eq $gpuType "cpu" -}}
 {{- $unifiedMem := eq $gpuType "nvidia-gb10" -}}
+{{- $isIntelGpu := eq $gpuType "intel-gpu" -}}
 {{- $engineArgs = include "llamacppqwen3635ba3bggufv3.engineArgs" (dict "Args" $engineArgs "IsCpu" $isCpuMode) -}}
 {{- /* nvidia.com/gpumem needs a BARE MiB int; Spark unified memory reuses the
-       same value as pod memory ("<MiB>Mi"). CPU mode skips GPU inject and gpumem. */ -}}
+       same value as pod memory ("<MiB>Mi"). Intel uses pod annotations for its 22Gi quota.
+       CPU mode skips GPU inject and gpumem. */ -}}
 {{- $gpuMiB := include "llmbase.gpuMiB" ($oe.LLAMACPP_REQUIRED_GPU_MEMORY | default "4096") -}}
+{{- if $isIntelGpu -}}
+{{- $gpuMiB = "22528" -}}
+{{- end -}}
 {{- if $unifiedMem -}}
 {{- $memRequest = printf "%sMi" $gpuMiB -}}
 {{- $memLimit = printf "%sMi" $gpuMiB -}}
@@ -59,7 +64,18 @@ spec:
       labels:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: llamacpp
+{{- if $isIntelGpu }}
+      annotations:
+        gpu.bytetrade.io/required-gpu-memory: "{{ $gpuMiB }}Mi"
+        gpu.bytetrade.io/limited-gpu-memory: "{{ $gpuMiB }}Mi"
+{{- end }}
     spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+{{- if $isIntelGpu }}
+        supplementalGroups: [993, 994]
+{{- end }}
       restartPolicy: Always
       volumes:
         - name: hf-cache
@@ -76,7 +92,18 @@ spec:
             defaultMode: 0555
       containers:
         - name: llamacpp
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+{{- if $isIntelGpu }}
+          image: docker.io/beclab/ggml-org-llama.cpp:server-intel-b11718
+{{- else }}
           image: docker.io/beclab/ggml-org-llama.cpp:server-cuda12-b10068
+{{- end }}
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/llm-init/wrappers/llamacpp.sh"]
           env:
@@ -135,17 +162,17 @@ spec:
             # Olares gpu-inject webhook (accelerator is -1/auto, can't carry it).
             # It's a non-overcommittable extended resource, so it must be in BOTH
             # requests and limits with the same value. Dropped on gb10 (unified
-            # memory uses pod memory instead) and cpu (no GPU inject).
+            # memory uses pod memory instead), Intel (pod annotations), and CPU.
             requests:
               cpu: "{{ $cpuRequest }}"
               memory: "{{ $memRequest }}"
-{{- if and (not $isCpuMode) (not $unifiedMem) }}
+{{- if eq $gpuType "nvidia" }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
             limits:
               cpu: "{{ $cpuLimit }}"
               memory: "{{ $memLimit }}"
-{{- if and (not $isCpuMode) (not $unifiedMem) }}
+{{- if eq $gpuType "nvidia" }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
 ---
