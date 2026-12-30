@@ -1,6 +1,4 @@
-{{- $opentvDomainENV := split "," (.Values.domain.opentv | default "") -}}
-{{- $opentvDomain := index $opentvDomainENV "_0" -}}
-{{- $opentvDomainRe := $opentvDomain | regexQuoteMeta -}}
+{{- $webHosts := include "opentv.webHosts" . | splitList "," | compact -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -24,18 +22,21 @@ data:
       uwsgi_temp_path /tmp/uwsgi;
       scgi_temp_path /tmp/scgi;
 
+      # OpenTV only trusts loopback sources, so map our own hosts (public and
+      # olares.local) to loopback. Any other origin passes through and is rejected.
+      map_hash_bucket_size 256;
       map $http_origin $opentv_origin {
         default $http_origin;
-        {{- if $opentvDomain }}
-        "https://{{ $opentvDomain }}" "http://127.0.0.1:41730";
-        "http://{{ $opentvDomain }}" "http://127.0.0.1:41730";
+        {{- range $webHosts }}
+        "https://{{ . }}" "http://127.0.0.1:41730";
+        "http://{{ . }}" "http://127.0.0.1:41730";
         {{- end }}
       }
       map $http_referer $opentv_referer {
         default $http_referer;
-        {{- if $opentvDomain }}
-        "~^https?://{{ $opentvDomainRe }}(?<path>/.*)$" "http://127.0.0.1:41730$path";
-        "~^https?://{{ $opentvDomainRe }}/?$" "http://127.0.0.1:41730/";
+        {{- range $webHosts }}
+        "~^https?://{{ . | regexQuoteMeta }}(?<path>/.*)$" "http://127.0.0.1:41730$path";
+        "~^https?://{{ . | regexQuoteMeta }}/?$" "http://127.0.0.1:41730/";
         {{- end }}
       }
 
