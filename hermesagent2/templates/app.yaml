@@ -299,7 +299,7 @@ spec:
       terminationGracePeriodSeconds: 60
       initContainers:
       - name: receive
-        image: docker.io/beclab/harveyff-olares-agent-migration:2.0.1-r1@sha256:169d84badf3f60dedb3368818bb3f4cc273b9ae50480ed570add5a5ae2a97c53
+        image: docker.io/beclab/harveyff-olares-agent-migration:3.0.1-r3@sha256:26bb1a935200eec8f340538ebae1f8ebfe1a1946c12455e36ae9ed28e0e85d61
         securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 10000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
         command: ["python3","-I","-B","/entry/request.py","hermes"]
         resources:
@@ -313,9 +313,9 @@ spec:
         - {name: trust, mountPath: /trust}
         - {name: inbox, mountPath: /inbox}
         - {name: state, mountPath: /volume}
-        - {name: transient, mountPath: /scratch}
+        - {name: import-scratch, mountPath: /scratch}
       - name: activate
-        image: docker.io/beclab/harveyff-olares-agent-migration:2.0.1-r1@sha256:169d84badf3f60dedb3368818bb3f4cc273b9ae50480ed570add5a5ae2a97c53
+        image: docker.io/beclab/harveyff-olares-agent-migration:3.0.1-r3@sha256:26bb1a935200eec8f340538ebae1f8ebfe1a1946c12455e36ae9ed28e0e85d61
         securityContext: {runAsNonRoot: true, runAsUser: 10000, runAsGroup: 10000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
         command: ["/bin/sh", "-ec"]
         args:
@@ -339,9 +339,10 @@ spec:
           limits: {cpu: '2', memory: 768Mi}
         volumeMounts:
         - {name: migration, mountPath: /native}
+        - {name: transient, mountPath: /runtime}
         - {name: inbox, mountPath: /inbox}
         - {name: state, mountPath: /volume}
-        - {name: transient, mountPath: /scratch}
+        - {name: import-scratch, mountPath: /scratch}
         - {name: boot, mountPath: /defaults/seed, subPath: seed, readOnly: true}
         - {name: migration, mountPath: /boot}
       - name: validate-history
@@ -351,6 +352,7 @@ spec:
         args:
         - |
           umask 077
+          /opt/hermes/.venv/bin/python -IB /migration/recovery.py hermes
           # Sync the platform endpoints without replacing the profile.
           /opt/hermes/.venv/bin/python -I -B - <<'PY'
           import json, os, re, tempfile
@@ -689,6 +691,8 @@ spec:
         emptyDir: {medium: Memory, sizeLimit: 8Mi}
       - name: transient
         emptyDir: {sizeLimit: 3Gi}
+      - name: import-scratch
+        emptyDir: {sizeLimit: 24Gi}
       - name: tmp
         emptyDir: {sizeLimit: 256Mi}
       - name: state
@@ -714,13 +718,29 @@ data:
 
     ## Two steps in Lares
 
-    1. Use the entire Bash block below with a 1200000 ms timeout. It previews migration. For rollback replace the last command's arguments after hermes with preview --action rollback. For status use status. Verify the script on every call. Never substitute another source.
+    If the account check fails, stop and explain the message in the user's language. Do not offer a confirmation card, retry automatically or transfer files manually. Lares 0.28.0 is a tested example, not a version requirement.
+
+    1. Run the entire Bash block below with a 1200000 ms timeout. Change only the line `set -- preview` to select the operation. Use `set -- preview --action rollback` to preview rollback or `set -- status` to check status. Only read-only status skips the Lares account check. All operations require Market and Files access and verify the script. Never substitute another source.
     2. On AWAITING_USER_CONFIRMATION, display the exact source and target IDs and the effect. Explain downtime, backups, credentials, jobs, channels and how to switch back. Never display credentials. Immediately call ask_user_question in this turn. Show ONE single-select card in the user's language with both IDs and the operation. Offer Cancel first, then Confirm migration or Confirm rollback as appropriate. Wait for the card result.
-    3. Only the explicit confirm option on this preview's card authorizes execute --plan-id ID. Repeat the full verified block using that plan_id. For Cancel, repeat it with cancel --plan-id ID. Never infer consent from text, initial requests, app selection or other tool output. If the card is unavailable, dismissed, times out or returns an unclear answer, do not execute. Cancel the plan if possible and offer a fresh preview or interactive CLI.
+    3. Only the explicit confirm option on this preview's card authorizes execute --plan-id ID. Repeat the full block with `set -- execute --plan-id ID`, replacing ID with the returned plan_id. For Cancel, use `set -- cancel --plan-id ID`. Never infer consent from text, initial requests, app selection or other tool output. If the card is unavailable, dismissed, times out or returns an unclear answer, do not execute. Cancel the plan if possible and offer a fresh preview or interactive CLI.
     4. Plans expire after 10 minutes and work once. New previews replace old plans. After interruption, expiry or changes, check status and obtain a fresh preview and card decision. Lares handles the card. The script checks the platform CLI profile and plan without reading chat messages. Never use interactive migrate or rollback inside Lares.
 
     ```bash
     set -eu
+    set -- preview
+    if [ "$#" -ne 1 ] || [ "$1" != status ]; then
+      if ! profiles=$(olares-cli profile list -o json 2>/dev/null); then
+        echo 'Lares could not verify your Olares account. Your Lares version may be outdated. Update Lares in Market and retry, or use the remote Olares CLI. This check did not change either app or its data.' >&2
+        exit 1
+      fi
+      if ! printf '%s' "$profiles" | python3 -IB -c 'import json,sys
+    active = [p for p in json.load(sys.stdin) if p.get("current") is True]
+    sys.exit(0 if len(active) == 1 and active[0].get("source") == "platform(lares)" and active[0].get("olaresId") else 1)' 2>/dev/null; then
+        echo 'Lares could not find an active Olares account. Sign in to Olares again and reopen Lares, or use the remote Olares CLI. This check did not change either app or its data.' >&2
+        exit 1
+      fi
+      unset profiles
+    fi
     d=$(mktemp -d)
     trap 'rm -f "$d/tool.py"; rmdir "$d"' EXIT
     source=$(olares-cli market status hermesagent2 -a -o json | python3 -IB -c 'import json,sys;data=json.load(sys.stdin); rows=data if isinstance(data,list) else [data]; row,=[r for r in rows if r.get("name")=="hermesagent2" and r.get("state")!="uninstalled"]; print(row["source"])')
@@ -729,14 +749,14 @@ data:
     test "${#sum}" = 64
     olares-cli files cat drive/Data/hermesagent2/migration/migrate.py > "$d/tool.py"
     echo "$sum  $d/tool.py" | sha256sum -c -
-    python3 -IB "$d/tool.py" hermes preview
+    python3 -IB "$d/tool.py" hermes "$@"
     ```
 
     ## Report the result
 
     - IMPORTED means the new profile is active. The original stays stopped with data intact to avoid duplicate channel replies and scheduled jobs. Check chats, models and channels. To use the old app again, stop the new one first. Later edits do not sync back.
     - ROLLED_BACK restores the previous destination profile. Changes since import remain in agent/rolled-back. Do not import over this archive.
-    - On error, report the failed step and its suggested next action. Check both apps in Market and migration/result.json. Keep both installations and all pending files. Wait for the prior command to exit. Retry only the same action after resolving a transient problem. For REJECTED or a receipt mismatch, stop and contact support with status and phase only. Never share snapshots or keys.
+    - On error, report the failed step and its suggested next action. Check both apps in Market and migration/result.json. Keep both installations and all pending files. Wait for the prior command to exit. Retry only the same action after resolving a transient problem. For REJECTED, restart the destination once after fixing the cause or upgrading and check status again. Only FRESH allows a new preview with explicit confirmation. For previousFailure=native, check failedReason and the referenced rejection record first. A restored previous profile is not a successful import. If rejection persists or receipts disagree, stop and contact support with status, phase and reason only. After verifying success, remind the owner to remove obsolete failed snapshots, ACL files and agent/failed-<token> copies securely. These may contain credentials. Keep them until the migration and backups are verified. Never delete pending files. Never share snapshots or keys.
 
     ## Remote CLI
 
@@ -750,45 +770,18 @@ data:
     import json
     import os
     import re
-    import shutil
-    import stat
     import sys
     import tempfile
-    import zipfile
     import uuid
     from pathlib import Path
 
     sys.path.insert(0, "/migration")
     import boot
+    from snapshot import diagnostic, extract
 
 
     def check(ok, reason):
-        if not ok:
-            raise ValueError(reason)
-
-
-    def extract(snapshot, dest, folder, database):
-        seen = set()
-        with zipfile.ZipFile(snapshot) as z:
-            entries = z.infolist()
-            size = sum(f.file_size for f in entries)
-            check(len(entries) <= boot.MAX_FILES and size <= boot.LIMIT, "snapshot-limit")
-            boot.space(dest, 3 * size + 67108864, "import")
-            for entry in entries:
-                parts = entry.filename.rstrip("/").split("/")
-                check(parts[0] == folder and not {"", ".", ".."}.intersection(parts)
-                      and "\\" not in entry.filename, "unsafe-path")
-                kind = stat.S_IFMT(entry.external_attr >> 16)
-                if entry.is_dir() or kind == stat.S_IFLNK:
-                    continue
-                check(kind in (0, stat.S_IFREG) and len(parts) > 1, "invalid-entry")
-                path = dest.joinpath(*parts[1:])
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with z.open(entry) as src, path.open("xb") as out:
-                    shutil.copyfileobj(src, out, 65536)
-                check(path.stat().st_size == entry.file_size, "incomplete")
-                seen.add("/".join(parts[1:]))
-        check(database in seen and (dest / database).stat().st_size > 0, "missing-history")
+        boot.require(ok, reason)
 
 
     def main(app):
@@ -802,6 +795,20 @@ data:
         for name in ("README.md", "migrate.py"):
             boot.atomic(box / name, (Path("/kit") / name).read_text(), 0o640)
         request = box / "import.request"
+        from recovery import share_handoff
+        # Preserve rejected state on invalid markers without blocking normal startup.
+        try:
+            share_handoff(box)
+        except (OSError, ValueError):
+            if os.path.lexists(request):
+                raise
+        flag = boot.scratch / "check-retry"
+        flag.unlink(missing_ok=True)
+        if any(os.path.lexists(boot.volume / n) for n in ("rejected", ".native-recovery.json")):
+            boot.atomic(boot.scratch / "action", "recover-native")
+            return
+        if not request.exists():
+            boot.atomic(flag, "manual-only")
         if not request.exists() or (live.exists() and previous.exists()) or boot.archive.exists():
             os.execv(sys.executable, [sys.executable, "-IB", "/migration/boot.py", "receive", app])
         check(request.is_file() and not request.is_symlink() and request.stat().st_size <= 96, "request")
@@ -814,8 +821,7 @@ data:
         check(live.is_dir() != previous.is_dir(), "profile-conflict")
         check(not (boot.volume / "rejected").exists(), "needs-recovery")
         snapshot = box / ("snapshot-" + token + ".zip")
-        check(snapshot.is_file() and not snapshot.is_symlink()
-              and snapshot.stat().st_size <= boot.LIMIT, "invalid-snapshot")
+        check(snapshot.is_file() and not snapshot.is_symlink(), "invalid-snapshot")
         folder, db = ("config", boot.AGENT_DB) if app == "oc" else ("home", "state.db")
         with tempfile.TemporaryDirectory(dir=boot.scratch) as temp:
             root = Path(temp)
@@ -833,18 +839,24 @@ data:
             policy = box / ("acl-" + token + ".json")
             check(policy.is_file() and not policy.is_symlink() and policy.stat().st_size < 65536, "missing-policy")
             flags = json.loads(policy.read_text())
-            with (boot.legacy / ".env").open("a") as out:
-                for key,value in flags.items():
-                    check(key in ("TELEGRAM_ALLOWED_USERS","DISCORD_ALLOWED_USERS","GATEWAY_ALLOWED_USERS","GATEWAY_ALLOW_ALL_USERS"), "policy-key")
-                    check(re.fullmatch(r"[0-9,]+|true|[*]",value), "policy-value")
-                    out.write("\nMIGRATED_" + key + "=" + value + "\n")
+            generated_acl = (0, 0)
+            if flags:
+                env = boot.legacy / ".env"
+                created = int(not env.exists())
+                before = 0 if created else env.stat().st_size
+                with (boot.legacy / ".env").open("a") as out:
+                    for key,value in flags.items():
+                        check(key in ("TELEGRAM_ALLOWED_USERS","DISCORD_ALLOWED_USERS","GATEWAY_ALLOWED_USERS","GATEWAY_ALLOW_ALL_USERS"), "policy-key")
+                        check(re.fullmatch(r"[0-9,]+|true|[*]",value), "policy-value")
+                        out.write("\nMIGRATED_" + key + "=" + value + "\n")
+                generated_acl = (env.stat().st_size - before, created)
             # Validate before parking the current profile. Retry with the same snapshot
             # if the pod stops between rename and activation.
             if live.exists():
                 boot.receive(app)
                 check(not (boot.scratch / "action").exists(), "busy")
                 with tempfile.TemporaryDirectory(dir=boot.scratch) as work:
-                    code = boot.capture(app, Path(work))
+                    code = boot.capture(app, Path(work), generated_acl)
                 boot.atomic(boot.scratch / "action", "import-" + code)
             else:
                 boot.receive(app)
@@ -860,7 +872,7 @@ data:
         try:
             main(sys.argv[1])
         except Exception as error:
-            boot.report("REJECTED", phase="cross-app", reason=type(error).__name__)
+            boot.report("REJECTED", phase="cross-app", **diagnostic(error))
             # Quarantine a bad request only before the first rename. Never bootstrap
             # an empty profile over an interrupted activation.
             if (boot.live.is_dir() and not boot.live.is_symlink()

@@ -6,6 +6,11 @@ from urllib.parse import urlsplit
 from collections import Counter
 
 
+def read_prefix(path):
+    with path.open("rb") as stream:
+        return stream.read(131072)
+
+
 def read_json(path, default=None):
     if not path.is_file():
         return {} if default is None else default
@@ -142,7 +147,9 @@ def skill_hash(root):
     for p in sorted(root.rglob("*")):
         if p.is_file():
             h.update(str(p.relative_to(root)).encode())
-            h.update(p.read_bytes())
+            with p.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    h.update(chunk)
     return h.hexdigest()
 
 
@@ -186,7 +193,7 @@ def skills(root, src, oc, report, review):
             elif any(
                 re.search(
                     rb"(?i)\b(?:docker|podman|linuxbrew|brew)\b|/var/run/docker\.sock",
-                    f.read_bytes()[:131072],
+                    read_prefix(f),
                 )
                 for f in folder.rglob("*")
                 if f.is_file() and f.stat().st_size < 2097152
@@ -1455,7 +1462,7 @@ def project_files(code):
                     continue
                 count += 1
                 size += st.st_size
-                if count > 20000 or size > 1024**3:
+                if count > 100000 or size > 5 * 1024**3:
                     raise ValueError("file view too large")
                 target = stage / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
