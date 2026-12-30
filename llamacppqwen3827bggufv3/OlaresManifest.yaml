@@ -4,10 +4,10 @@ apiVersion: 'v3'
 metadata:
   name: llamacppqwen3827bggufv3
   icon: https://app.cdn.olares.com/appstore/llm/llamacpp/qwen.png
-  description: "Qwen3.8-27B (GGUF UD-Q4_K_XL) served with llama.cpp."
+  description: "Qwen3.8-27B (GGUF UD-Q4_K_XL) served with llama.cpp. llm-init and the inference engine share runtime state through Common and can run on different nodes."
   appid: llamacppqwen3827bggufv3
   title: Qwen3.8-27B (llama.cpp)
-  version: '1.0.24'
+  version: '1.0.26'
   categories:
     - AI
     - models
@@ -35,9 +35,22 @@ workloadReplicas:
   llamacppqwen3827bggufv3: 1
   llminit: 1
 spec:
+  runAsUser: true
   onlyAdmin: true
   versionName: 'unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL'
   upgradeDescription: |
+    **1.0.26**
+
+    All application containers now run without root privileges. Intel discrete GPUs use Olares device allocation with supplementary groups 993 and 994. Existing models and settings in Common are reused.
+
+    **1.0.25**
+
+    Only the Intel discrete GPU engine runs as root to access the GPU. The Model Console and other compute modes run as a regular user.
+
+    Requires Olares 1.12.7 or later. Olares prepares the model directories. The app reuses settings in Common and no longer imports older settings from Cache. Back up any settings stored only in Cache before upgrading.
+
+    Adds support for Intel discrete GPUs with 26 GiB of video memory. The NVIDIA and GB10 engine stays on b12352.
+
     v1.0.24
     - Set `reasoning_effort` to `none` to turn off thinking for the current chat request.
   fullDescription: |
@@ -55,6 +68,11 @@ spec:
     |----------------|-------------------|--------------------------------------------------|
     | `nvidia`       | GPU (CUDA)        | Uses `23Gi` GPU memory; `-ngl all` for full GPU  |
     | `nvidia-gb10`  | GPU (Spark)       | Like above, but memory is managed by the pod     |
+
+    **Intel acceleration**
+    - `intel-gpu`: Intel discrete GPU, 26Gi VRAM and 6Gi system-memory reservation (50Gi limit).
+    - Engine image: `beclab/ggml-org-llama.cpp:server-intel-b11718`.
+    - Intel preset: `-c 104448 -ngl all -fa on -ctk q8_0 -ctv q8_0 --jinja -np 1 -b 2048 -ub 2048 --spec-type draft-mtp --spec-draft-n-max 2 LLAMA_ARG_OVERRIDE_TENSOR=blk.14.ffn_down.weight=CPU -t 6 -tb 6`. Custom engine arguments are preserved.
 
     **How It Works**
     First, Model Console downloads the model and gets it ready, then `llama.cpp` starts serving the model when it's ready. These two parts run separately but share files and progress info.
@@ -106,11 +124,20 @@ spec:
       limitedMemory: "48Gi"
       requiredMemory: "32Gi"
 
+    - mode: intel-gpu
+      limitedCpu: "15360m"
+      requiredCpu: "1100m"
+      requiredDisk: 50Mi
+      limitedDisk: 500Gi
+      requiredMemory: "6Gi"
+      limitedMemory: "50Gi"
+      requiredGPUMemory: "26Gi"
+      limitedGPUMemory: "26Gi"
+
   supportArch:
     - amd64
     - arm64
 permission:
-  appCache: true
   appData: true
   appCommon: true
 options:
@@ -168,7 +195,6 @@ envs:
     - title: None
       value: none
     description:  "The model capabilities. Pick what your model supports, if no extra capabilities, pick None."
-  # A chat request can select none to turn off thinking for that request.
   - envName: MODEL_REASONING_EFFORT
     required: false
     type: string
