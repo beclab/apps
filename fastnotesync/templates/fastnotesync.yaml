@@ -17,8 +17,133 @@ spec:
       labels:
         io.kompose.service: fastnotesync
     spec:
+      initContainers:
+        - name: migrate-data
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: docker.io/beclab/python:3.12.12-alpine3.22
+          command:
+            - python3
+            - -u
+            - -c
+            - |
+              def copy_store(part):
+                  """Copy a stopped application's readable legacy store once. Never modify the source."""
+                  import hashlib
+                  import os
+                  import shutil
+                  import stat
+                  from pathlib import Path
+
+                  root = Path("/next")
+                  source = Path("/legacy") / part
+                  target = root / part
+                  stage = root / "pending"
+                  marker = ".olares-copy-complete-v1"
+                  os.umask(0o077)
+                  if os.getuid() != 1000:
+                      raise RuntimeError("Expected application user")
+                  if target.is_symlink():
+                      raise RuntimeError("Unexpected data link")
+                  if (target / marker).is_file() and not (target / marker).is_symlink():
+                      print("Using existing store")
+                      return
+                  if target.exists() and (not target.is_dir() or any(target.iterdir())):
+                      raise RuntimeError("Unrecognized destination; retaining both stores")
+                  if stage.is_symlink():
+                      raise RuntimeError("Unexpected staging link")
+                  if stage.exists():
+                      if stage.stat().st_uid != os.getuid():
+                          raise RuntimeError("Invalid staging owner")
+                      shutil.rmtree(stage)
+
+                  def files(folder):
+                      for path in folder.iterdir():
+                          if path == Path("/legacy/storage/vault_fts"):
+                              print("Skipping derived full-text index. Rebuild it for each vault after sign-in.")
+                              continue
+                          kind = path.lstat().st_mode
+                          if path == Path("/legacy/config/.server_uuid") and stat.S_ISREG(kind) and not os.access(path, os.R_OK):
+                              print("Server UUID is private to the previous user. Sign in again after migration.")
+                              continue
+                          if stat.S_ISDIR(kind):
+                              yield path.relative_to(source), None
+                              yield from files(path)
+                          elif stat.S_ISREG(kind):
+                              s = path.stat()
+                              yield path.relative_to(source), (s.st_size, s.st_mtime_ns, s.st_ino)
+                          else:
+                              raise RuntimeError("Unsupported file type in old store")
+
+                  def digest(path):
+                      with path.open("rb") as stream:
+                          return hashlib.file_digest(stream, "sha256").digest()
+
+                  if source.is_symlink():
+                      raise RuntimeError("Unexpected source link")
+                  before = dict(files(source)) if source.exists() else {}
+                  if Path(marker) in before:
+                      raise RuntimeError("Unexpected reserved marker in old store")
+                  needed = sum(info[0] for info in before.values() if info)
+                  if needed + 16*1024**2 > shutil.disk_usage(root).free:
+                      raise RuntimeError("Not enough space for the legacy data")
+                  stage.mkdir()
+                  for name, info in before.items():
+                      path = source / name
+                      new = stage / name
+                      if info is None:
+                          new.mkdir()
+                          continue
+                      with path.open("rb") as src, new.open("xb") as dst:
+                          shutil.copyfileobj(src, dst, 1024*1024)
+                          dst.flush()
+                          os.fsync(dst.fileno())
+                      if digest(path) != digest(new):
+                          raise RuntimeError("Copy verification failed")
+                      os.utime(new, ns=(info[1], info[1]))
+                  if source.exists() and before != dict(files(source)):
+                      raise RuntimeError("Source changed during migration")
+                  with (stage / marker).open("x") as ready:
+                      ready.write("copied-v1\n")
+                      ready.flush()
+                      os.fsync(ready.fileno())
+                  os.replace(stage, target)
+                  print("Verified old files", sum(1 for info in before.values() if info), "bytes", needed)
+
+              copy_store("storage")
+              copy_store("config")
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 1000m, memory: 256Mi}
+          volumeMounts:
+            - name: fastnotesync-data
+              mountPath: /legacy
+              readOnly: true
+            - name: private-data
+              mountPath: /next
+            - name: old-temp
+              mountPath: /legacy/storage/temp
+              readOnly: true
+            - name: old-uploads
+              mountPath: /legacy/storage/uploads
+              readOnly: true
+            - name: old-database
+              mountPath: /legacy/storage/database
+              readOnly: true
       containers:
         - name: fastnotesync
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: docker.io/haierkeys/fast-note-sync-service:3.7.0
           env:
             - name: TZ
@@ -35,14 +160,30 @@ spec:
               containerPort: 9000
               protocol: TCP
           volumeMounts:
-            - name: fastnotesync-data
+            - name: private-data
               mountPath: /fast-note-sync/storage
               subPath: storage
-            - name: fastnotesync-data
+            - name: private-data
               mountPath: /fast-note-sync/config
               subPath: config
       restartPolicy: Always
       volumes:
+        - name: old-temp
+          hostPath:
+            type: DirectoryOrCreate
+            path: '{{ .Values.userspace.appData }}/fastnotesync/storage/temp'
+        - name: old-uploads
+          hostPath:
+            type: DirectoryOrCreate
+            path: '{{ .Values.userspace.appData }}/fastnotesync/storage/uploads'
+        - name: old-database
+          hostPath:
+            type: DirectoryOrCreate
+            path: '{{ .Values.userspace.appData }}/fastnotesync/storage/database'
+        - name: private-data
+          hostPath:
+            type: DirectoryOrCreate
+            path: '{{ .Values.userspace.appData }}/rootless-data'
         - name: fastnotesync-data
           hostPath:
             type: DirectoryOrCreate
