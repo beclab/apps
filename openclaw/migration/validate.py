@@ -6,6 +6,11 @@ from urllib.parse import urlsplit
 from collections import Counter
 
 
+def read_prefix(path):
+    with path.open("rb") as stream:
+        return stream.read(131072)
+
+
 def read_json(path, default=None):
     if not path.is_file():
         return {} if default is None else default
@@ -142,7 +147,9 @@ def skill_hash(root):
     for p in sorted(root.rglob("*")):
         if p.is_file():
             h.update(str(p.relative_to(root)).encode())
-            h.update(p.read_bytes())
+            with p.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    h.update(chunk)
     return h.hexdigest()
 
 
@@ -186,7 +193,7 @@ def skills(root, src, oc, report, review):
             elif any(
                 re.search(
                     rb"(?i)\b(?:docker|podman|linuxbrew|brew)\b|/var/run/docker\.sock",
-                    f.read_bytes()[:131072],
+                    read_prefix(f),
                 )
                 for f in folder.rglob("*")
                 if f.is_file() and f.stat().st_size < 2097152
@@ -1363,10 +1370,10 @@ def publish(status, **details):
 
 
 def update_attachment_hints():
-    # 1.0.4 users already have a verified profile and an SSH workspace.
+    # Also revisit verified imports that only received the v1 web attachment fix.
     # Only patch the active import, once. A crash before the marker is safe
     # because the SQLite transaction only matches legacy absolute paths.
-    marker = live / ".attachment-hints-v1"
+    marker = live / ".attachment-hints-v2"
     if marker.exists():
         return
     try:
@@ -1409,7 +1416,12 @@ def ready(home):
         stderr=subprocess.DEVNULL,
     )
     try:
-        for _ in range(140):
+        # Start the clock per process, after asset restoration and attachment I/O.
+        # Discord and graceful shutdown have independent waits.
+        started = time.monotonic()
+        stage = "profile" if home == live else "bootstrap"
+        deadline = started + (240 if home == live else 120)
+        while time.monotonic() < deadline:
             if proc.poll() is not None:
                 raise RuntimeError("exit " + str(proc.returncode))
             try:
@@ -1421,12 +1433,19 @@ def ready(home):
             time.sleep(0.5)
         else:
             raise TimeoutError()
-        return await_discord(home, proc)
+        print("Gateway ready", stage, round(time.monotonic() - started, 2), flush=True)
+        adapter_start = time.monotonic()
+        adapter = await_discord(home, proc)
+        if adapter is not None:
+            print("Discord ready", adapter, round(time.monotonic() - adapter_start, 2), flush=True)
+        return adapter
     finally:
         if proc.poll() is None:
+            stopping = time.monotonic()
             proc.terminate()
             try:
                 proc.wait(40)
+                print("Gateway exited", stage, round(time.monotonic() - stopping, 2), flush=True)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
