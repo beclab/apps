@@ -32,3 +32,19 @@
 {{- end -}}
 {{- $args -}}
 {{- end -}}
+
+{{- /* Resolve GPU type safely when the legacy GPU object is absent. */ -}}
+{{- define "llamacppqwen3627bmtpq4kxlv3.gpuType" -}}
+{{- $gpu := .Values.GPU | default dict -}}
+{{- .Values.gpu | default $gpu.Type | default "nvidia" -}}
+{{- end -}}
+{{- /* Intel keeps the original 128K context, single slot, and MTP depth 2.
+         Preserve complete user-supplied custom argument strings. */ -}}
+{{- define "llamacppqwen3627bmtpq4kxlv3.platformArgs" -}}
+{{- $args := trim (.Args | default "") -}}
+{{- if and (eq .Gpu "intel-gpu") (or (eq $args "") (eq $args "-c 131072 -ngl all -fa on -ctk q8_0 -ctv q8_0 --jinja -np 1 --spec-type draft-mtp --spec-draft-n-max 2")) -}}
+-c 131072 -ngl all -fa on -ctk q8_0 -ctv q8_0 --jinja -np 1 --spec-type draft-mtp --spec-draft-n-max 2 -b 512 -ub 256 --offline
+{{- else -}}
+{{- $args -}}
+{{- end -}}
+{{- end -}}
