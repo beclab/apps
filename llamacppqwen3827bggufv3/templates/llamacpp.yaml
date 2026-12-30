@@ -13,18 +13,23 @@
 {{- $memRequest := trim ($oe.LLAMACPP_MEMORY_REQUEST | default "7Gi") -}}
 {{- $cpuLimit := trim ($oe.LLAMACPP_CPU_LIMIT | default "6") -}}
 {{- $memLimit := trim ($oe.LLAMACPP_MEMORY_LIMIT | default "48Gi") -}}
-{{- $gpuType := .Values.gpu | default "" -}}
-{{- if not $gpuType -}}
-{{- $gpuType = .Values.GPU.Type | default "nvidia" -}}
-{{- end -}}
+{{- $gpuType := include "llamacppqwen3827bggufv3.gpuType" . -}}
 {{- $unifiedMem := eq $gpuType "nvidia-gb10" -}}
+{{- $isIntelGpu := eq $gpuType "intel-gpu" -}}
 {{- $engineArgs = include "llamacppqwen3827bggufv3.engineArgs" (dict "Args" $engineArgs) -}}
+{{- $engineArgs = include "llamacppqwen3827bggufv3.platformArgs" (dict "Args" $engineArgs "Gpu" $gpuType) -}}
 {{- /* nvidia.com/gpumem needs a BARE MiB int; Spark unified memory reuses the
        same value as pod memory ("<MiB>Mi"). */ -}}
 {{- $gpuMiB := include "llmbase.gpuMiB" ($oe.LLAMACPP_REQUIRED_GPU_MEMORY | default "4096") -}}
 {{- if $unifiedMem -}}
 {{- $memRequest = printf "%sMi" $gpuMiB -}}
 {{- $memLimit = printf "%sMi" $gpuMiB -}}
+{{- end -}}
+{{- if $isIntelGpu -}}
+{{- $memRequest = "4Gi" -}}
+{{- end -}}
+{{- if $isIntelGpu -}}
+{{- $gpuMiB = "26624" -}}
 {{- end -}}
 {{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 ---
@@ -56,7 +61,16 @@ spec:
       labels:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: llamacpp
+{{- if $isIntelGpu }}
+      annotations:
+        gpu.bytetrade.io/required-gpu-memory: "{{ $gpuMiB }}Mi"
+        gpu.bytetrade.io/limited-gpu-memory: "{{ $gpuMiB }}Mi"
+{{- end }}
     spec:
+{{- if $isIntelGpu }}
+      securityContext:
+        supplementalGroups: [993, 994]
+{{- end }}
       restartPolicy: Always
       volumes:
         - name: hf-cache
@@ -73,7 +87,18 @@ spec:
             defaultMode: 0555
       containers:
         - name: llamacpp
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+{{- if $isIntelGpu }}
+          image: docker.io/beclab/ggml-org-llama.cpp:server-intel-b11718
+{{- else }}
           image: docker.io/beclab/ggml-org-llama.cpp:server-cuda13-b12352
+{{- end }}
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/llm-init/wrappers/llamacpp.sh"]
           env:
@@ -91,6 +116,8 @@ spec:
               value: "3600"
             - name: ENGINE_ARGS
               value: "{{ $engineArgs }}"
+            - name: OLARES_GPU_MODE
+              value: {{ $gpuType | quote }}
             - name: HF_HUB_CACHE
               value: /cache/hf/hub
 {{- if $hfEndpoint }}
@@ -134,13 +161,13 @@ spec:
             requests:
               cpu: "{{ $cpuRequest }}"
               memory: "{{ $memRequest }}"
-{{- if not $unifiedMem }}
+{{- if eq $gpuType "nvidia" }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
             limits:
               cpu: "{{ $cpuLimit }}"
               memory: "{{ $memLimit }}"
-{{- if not $unifiedMem }}
+{{- if eq $gpuType "nvidia" }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
 ---
