@@ -17,10 +17,117 @@ spec:
       labels:
         io.kompose.service: vaultwarden
     spec:
+      initContainers:
+        - name: migrate-data
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: docker.io/beclab/python:3.12.12-alpine3.22
+          command:
+            - python3
+            - -u
+            - -c
+            - |
+              """Copy a stopped application's readable legacy store once. Never modify the source."""
+              import hashlib
+              import os
+              import shutil
+              import stat
+              from pathlib import Path
+
+              root = Path("/next")
+              source = Path("/legacy")
+              target = root / "store"
+              stage = root / "pending"
+              marker = ".olares-copy-complete-v1"
+              os.umask(0o077)
+              if os.getuid() != 1000:
+                  raise RuntimeError("Expected application user")
+              if target.is_symlink():
+                  raise RuntimeError("Unexpected data link")
+              if (target / marker).is_file() and not (target / marker).is_symlink():
+                  print("Using existing store")
+                  raise SystemExit(0)
+              if target.exists() and (not target.is_dir() or any(target.iterdir())):
+                  raise RuntimeError("Unrecognized destination; retaining both stores")
+              if stage.is_symlink():
+                  raise RuntimeError("Unexpected staging link")
+              if stage.exists():
+                  if stage.stat().st_uid != os.getuid():
+                      raise RuntimeError("Invalid staging owner")
+                  shutil.rmtree(stage)
+
+              def files(folder):
+                  for path in folder.iterdir():
+                      kind = path.lstat().st_mode
+                      if stat.S_ISDIR(kind):
+                          yield path.relative_to(source), None
+                          yield from files(path)
+                      elif stat.S_ISREG(kind):
+                          s = path.stat()
+                          yield path.relative_to(source), (s.st_size, s.st_mtime_ns, s.st_ino)
+                      else:
+                          raise RuntimeError("Unsupported file type in old store")
+
+              def digest(path):
+                  with path.open("rb") as stream:
+                      return hashlib.file_digest(stream, "sha256").digest()
+
+              before = dict(files(source))
+              if Path(marker) in before:
+                  raise RuntimeError("Unexpected reserved marker in old store")
+              needed = sum(info[0] for info in before.values() if info)
+              if needed + 16*1024**2 > shutil.disk_usage(root).free:
+                  raise RuntimeError("Not enough space for the legacy data")
+              stage.mkdir()
+              for name, info in before.items():
+                  path = source / name
+                  new = stage / name
+                  if info is None:
+                      new.mkdir()
+                      continue
+                  with path.open("rb") as src, new.open("xb") as dst:
+                      shutil.copyfileobj(src, dst, 1024*1024)
+                      dst.flush()
+                      os.fsync(dst.fileno())
+                  if digest(path) != digest(new):
+                      raise RuntimeError("Copy verification failed")
+                  os.utime(new, ns=(info[1], info[1]))
+              if before != dict(files(source)):
+                  raise RuntimeError("Source changed during migration")
+              with (stage / marker).open("x") as ready:
+                  ready.write("copied-v1\n")
+                  ready.flush()
+                  os.fsync(ready.fileno())
+              os.replace(stage, target)
+              print("Verified old files", sum(1 for info in before.values() if info), "bytes", needed)
+
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 1000m, memory: 256Mi}
+          volumeMounts:
+            - name: vaultwarden-data
+              mountPath: /legacy
+              readOnly: true
+            - name: private-data
+              mountPath: /next
       containers:
         - name: vaultwarden
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: docker.io/vaultwarden/server:1.38.0
           env:
+            - name: ROCKET_PORT
+              value: "8080"
             - name: PGID
               value: "1000"
             - name: PUID
@@ -50,13 +157,18 @@ spec:
               memory: 256Mi
           ports:
             - name: http
-              containerPort: 80
+              containerPort: 8080
               protocol: TCP
           volumeMounts:
             - mountPath: /data
-              name: vaultwarden-data
+              name: private-data
+              subPath: store
       restartPolicy: Always
       volumes:
+        - name: private-data
+          hostPath:
+            type: DirectoryOrCreate
+            path: '{{ .Values.userspace.appData }}/rootless-data'
         - name: vaultwarden-data
           hostPath:
             type: DirectoryOrCreate
@@ -73,6 +185,6 @@ spec:
   ports:
     - name: "80"
       port: 80
-      targetPort: 80
+      targetPort: 8080
   selector:
     io.kompose.service: vaultwarden
