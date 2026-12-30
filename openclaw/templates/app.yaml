@@ -1,0 +1,1127 @@
+{{- /* Olares 1.12.8 only passes the default host. Read this release's own
+      entrance settings at render time. Newer installers supply the full list. */ -}}
+{{- $routes := dict -}}
+{{- if or (not (contains "," (.Values.domain.openclaw | default ""))) (not (contains "," (.Values.domain.terminal | default ""))) -}}
+  {{- $identity := printf "%s-%s" .Release.Namespace .Release.Name -}}
+  {{- $app := lookup "app.bytetrade.io/v1alpha1" "Application" "" $identity | default dict -}}
+  {{- $spec := $app.spec | default dict -}}
+  {{- if eq ($spec.owner | default "") .Values.bfl.username -}}
+    {{- $settings := $spec.settings | default dict -}}
+    {{- $personal := get ($spec.userSettings | default dict) .Values.bfl.username | default dict -}}
+    {{- $raw := get $personal "customDomain" | default (get $settings "customDomain") | default "{}" -}}
+    {{- $routes = fromJson $raw | default dict -}}
+  {{- end -}}
+{{- end -}}
+{{- $entranceHosts := dict -}}
+{{- range $entrance := list "openclaw" "terminal" -}}
+{{- $hosts := list -}}
+{{- range $name := splitList "," (index ($.Values.domain | default dict) $entrance | default "") -}}
+  {{- if trim $name -}}{{- $hosts = append $hosts (trim $name | lower) -}}{{- end -}}
+{{- end -}}
+{{- if eq (len $hosts) 1 -}}
+  {{- $route := get $routes $entrance | default dict -}}
+  {{- with get $route "third_level_domain" -}}
+    {{- if regexMatch "^[a-zA-Z0-9-]+$" . -}}
+      {{- $hosts = prepend $hosts (printf "%s.%s" . $.Values.user.zone | lower) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- with get $route "third_party_domain" -}}
+    {{- $hosts = prepend $hosts (trim . | lower) -}}
+  {{- end -}}
+{{- end -}}
+{{- $hosts = uniq $hosts -}}
+{{- range $name := $hosts -}}
+  {{- if not (regexMatch "^[a-z0-9][a-z0-9.-]*[a-z0-9]$" $name) -}}{{ fail "Invalid Olares entrance host" }}{{- end -}}
+{{- end -}}
+{{- $_ := set $entranceHosts $entrance $hosts -}}
+{{- end -}}
+{{- $hosts := get $entranceHosts "openclaw" -}}
+{{- $terminalHosts := get $entranceHosts "terminal" -}}
+{{- $primary := first $hosts | default "" -}}
+
+{{- $oe := .Values.olaresEnv | default dict -}}
+{{- $old := (lookup "v1" "Secret" .Release.Namespace "bootstrap") | default dict -}}
+{{- $prev := (get $old "data") | default dict -}}
+{{- $relay := (get $prev "relay" | default "" | b64dec) | default (randAlphaNum 64) -}}
+{{- $local := (lookup "v1" "Secret" .Release.Namespace "cli-local") | default dict -}}
+{{- $prior := (get $local "data") | default dict -}}
+apiVersion: v1
+kind: Secret
+metadata: {name: cli-local, namespace: "{{ .Release.Namespace }}"}
+data:
+  credential: {{ get $prior "credential" | default (randAlphaNum 56 | b64enc) | quote }}
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: bootstrap, namespace: "{{ .Release.Namespace }}"}
+stringData:
+  relay: {{ $relay | quote }}
+  GOG_KEYRING_PASSWORD: {{ index $oe "GOG_KEYRING_PASSWORD" | default "" | toString | quote }}
+  seed: |
+    {
+      "tools": {
+        "fs": {
+          "workspaceOnly": true
+        },
+        "exec": {
+          "mode": "ask"
+        },
+        "elevated": {
+          "enabled": false
+        }
+      },
+      "agents": {
+        "defaults": {
+          "model": {
+            "primary": "olares/default-chat"
+          },
+          "workspace": "/home/node/.openclaw/live/workspace",
+          "thinkingDefault": "off",
+          "sandbox": {
+            "mode": "all",
+            "backend": "ssh",
+            "scope": "agent",
+            "workspaceAccess": "rw",
+            "ssh": {
+              "target": "sandbox@sandbox:2222",
+              "workspaceRoot": "/home/sandbox/workspace",
+              "identityFile": "/remote/id",
+              "knownHostsFile": "/remote/known_hosts",
+              "strictHostKeyChecking": true,
+              "updateHostKeys": false
+            }
+          }
+        }
+      },
+      "models": {
+        "providers": {
+          "olares": {
+            "baseUrl": "https://router.{{ .Values.user.zone }}/v1",
+            "apiKey": "olares",
+            "api": "openai-completions",
+            "models": [
+              {
+                "id": "default-chat",
+                "name": "Router",
+                "contextWindow": 65536,
+                "maxTokens": 8192
+              }
+            ]
+          }
+        }
+      },
+      "gateway": {
+        "mode": "local",
+        "bind": "loopback",
+        "controlUi": {
+          "enabled": true,
+          "allowedOrigins": [
+            {{- range $i, $d := $hosts }}{{ if $i }},{{ end }}{{ printf "https://%s" (trim $d) | toJson }}{{ end }}
+          ]
+        },
+        "trustedProxies": [
+          "127.0.0.1"
+        ],
+        "auth": {
+          "mode": "trusted-proxy",
+          "identityScopes": {
+            "{{ .Values.bfl.username }}": [
+              "operator.read",
+              "operator.write",
+              "operator.approvals",
+              "operator.questions",
+              "operator.pairing"
+            ]
+          },
+          "trustedProxy": {
+            "userHeader": "x-forwarded-user",
+            "requiredHeaders": [
+              "x-forwarded-proto",
+              "x-forwarded-host"
+            ],
+            "allowLoopback": true,
+            "allowUsers": [
+              "{{ .Values.bfl.username }}"
+            ],
+            "deviceAutoApprove": {
+              "enabled": true,
+              "scopes": [
+                "operator.read",
+                "operator.write",
+                "operator.approvals",
+                "operator.questions"
+              ]
+            }
+          }
+        }
+      },
+      "update": {
+        "checkOnStart": false
+      }
+    }
+  nginx.conf: |
+    pid /tmp/nginx.pid;
+    worker_processes 2;
+    events { worker_connections 512; }
+    http {
+      include /tmp/resolver.conf;
+      access_log off;
+      error_log /dev/stderr warn;
+      proxy_temp_path /tmp/proxy;
+      client_body_temp_path /tmp/body;
+      fastcgi_temp_path /tmp/fastcgi;
+      uwsgi_temp_path /tmp/uwsgi;
+      scgi_temp_path /tmp/scgi;
+      map $http_upgrade $connection_upgrade { default upgrade; '' close; }
+      map $host $valid_host {
+        default 0;
+        {{- range $h := $hosts }}
+        "{{ trim $h }}" 1;
+        {{- end }}
+      }
+      map $host $valid_terminal_host {
+        default 0;
+        {{- range $h := $terminalHosts }}
+        "{{ $h }}" 1;
+        {{- end }}
+      }
+      map $http_origin $valid_origin {
+        default 0;
+        "" 1;
+        {{- range $h := $hosts }}
+        "https://{{ trim $h }}" 1;
+        {{- end }}
+      }
+      map "$request_method:$http_origin" $unsafe_no_origin {
+        default 0;
+        ~^(POST|PUT|PATCH|DELETE):$ 1;
+      }
+      server {
+        listen 127.0.0.1:18081;
+        location = /_live { return 204; }
+        location = /_ready { proxy_pass http://127.0.0.1:18789/readyz; proxy_set_header Host {{ $primary }}; }
+        location / { return 404; }
+      }
+      # Only a successful response from the private Olares entrance can unlock Bash.
+      # Internal clients can supply HTTP headers, but have no Olares session.
+      server {
+        listen 8081;
+        server_name _;
+        absolute_redirect off;
+        server_tokens off;
+        add_header Cache-Control no-store always;
+        add_header Content-Security-Policy "frame-ancestors 'none'" always;
+        add_header X-Frame-Options DENY always;
+        add_header Referrer-Policy no-referrer always;
+        add_header X-Content-Type-Options nosniff always;
+        if ($valid_terminal_host = 0) { return 421; }
+        if ($request_method != GET) { return 405; }
+        if ($http_x_bfl_user != "{{ .Values.bfl.username }}") { return 403; }
+        if ($http_sec_fetch_site = cross-site) { return 403; }
+
+        location = /_terminal_session { return 204; }
+        location = /_verify_terminal {
+          internal;
+          proxy_pass_request_body off;
+          proxy_pass_request_headers off;
+          proxy_set_header Content-Length "";
+          proxy_set_header Host $host;
+          proxy_set_header Cookie $http_cookie;
+          proxy_set_header Authorization $http_authorization;
+          proxy_ssl_server_name on;
+          proxy_ssl_name $host;
+          proxy_ssl_verify on;
+          proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+          proxy_ssl_verify_depth 4;
+          proxy_connect_timeout 4s;
+          proxy_read_timeout 6s;
+          proxy_pass https://$host/_terminal_session;
+        }
+        location = /ws {
+          if ($http_origin != "https://$host") { return 403; }
+          if ($http_upgrade !~* "^websocket$") { return 403; }
+          auth_request /_verify_terminal;
+          auth_request_set $verified_status $upstream_status;
+          error_page 500 502 504 = @unavailable;
+          proxy_http_version 1.1;
+          proxy_pass_request_headers off;
+          proxy_set_header Host $host;
+          proxy_set_header Origin $http_origin;
+          proxy_set_header Upgrade websocket;
+          proxy_set_header Connection upgrade;
+          proxy_set_header Sec-WebSocket-Key $http_sec_websocket_key;
+          proxy_set_header Sec-WebSocket-Version $http_sec_websocket_version;
+          proxy_set_header Sec-WebSocket-Protocol tty;
+          proxy_read_timeout 3600s;
+          proxy_pass http://127.0.0.1:$terminal_port;
+        }
+        location @unavailable { return 503 "Unable to verify the Olares session or start the terminal. Please reconnect."; }
+        location ~ ^/(token)?$ {
+          if ($http_upgrade != "") { return 403; }
+          proxy_pass_request_headers off;
+          proxy_set_header Host $host;
+          proxy_pass http://127.0.0.1:7681;
+        }
+        location / { return 404; }
+      }
+      map $verified_status $terminal_port {
+        204 7681;
+        default 18081;
+      }
+      server {
+        listen 8080;
+        server_name _;
+        add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
+        # The Olares private gateway authenticates the user.
+        if ($http_x_bfl_user != "{{ .Values.bfl.username }}") { return 403; }
+        if ($valid_host = 0) { return 421; }
+        if ($http_sec_fetch_site = cross-site) { return 403; }
+        if ($valid_origin = 0) { return 403; }
+        if ($unsafe_no_origin) { return 403; }
+        client_max_body_size 8m;
+        client_body_timeout 120s;
+        proxy_connect_timeout 5s;
+        proxy_next_upstream off;
+        server_tokens off;
+        add_header Cache-Control "private, no-store" always;
+        location ^~ /_exchange/ {
+          proxy_pass http://127.0.0.1:9274;
+          proxy_pass_request_headers off;
+          proxy_set_header X-Exchange $http_x_exchange;
+          proxy_set_header X-Relay "{{ $relay }}";
+          proxy_read_timeout 45s;
+          proxy_buffering off;
+        }
+        location / {
+          proxy_set_header Accept-Encoding "";
+          sub_filter '</body>' '<script src="/_exchange/panel.js" defer></script></body>';
+          proxy_pass http://127.0.0.1:18789;
+          proxy_http_version 1.1;
+          proxy_set_header Upgrade $http_upgrade;
+          proxy_set_header Connection $connection_upgrade;
+          proxy_set_header Host $host;
+          proxy_set_header X-Authorization "";
+          proxy_set_header X-Forwarded-Proto https;
+          proxy_set_header X-Forwarded-Host $host;
+          proxy_set_header X-Forwarded-For $remote_addr;
+          proxy_set_header X-Forwarded-User "{{ .Values.bfl.username }}";
+          proxy_set_header Forwarded "";
+          proxy_set_header X-Real-IP $remote_addr;
+          proxy_set_header Cookie "";
+          proxy_hide_header Set-Cookie;
+          proxy_hide_header Cache-Control;
+          proxy_set_header X-OpenClaw-Scopes "";
+          proxy_set_header X-Hermes-Session-Token "";
+          proxy_set_header Authorization "";
+          proxy_request_buffering off;
+          proxy_buffering off;
+          proxy_read_timeout 3600s;
+          proxy_send_timeout 3600s;
+        }
+      }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: "{{ .Release.Name }}", namespace: "{{ .Release.Namespace }}"}
+spec:
+  replicas: {{ .Values.workloads.openclaw.replicaCount }}
+  strategy: {type: Recreate}
+  selector: {matchLabels: {io.kompose.service: openclaw}}
+  template:
+    metadata:
+      labels: {io.kompose.service: openclaw, app: openclaw}
+      annotations: {release: "{{ .Release.Revision }}", chart-version: "{{ .Chart.Version }}"}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      # Gateway and ttyd run in separate process groups within the agent container.
+      initContainers:
+      - name: receive
+        image: docker.io/beclab/harveyff-olares-agent-migration:2.0.0-r6@sha256:3d01efb11c78ede59704e8ee72edb3153c80b487b857178afa2ea819448c3a32
+        securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
+        command: ["python3","-I","-B","/entry/request.py","oc"]
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {cpu: '2', memory: 768Mi}
+        volumeMounts:
+        - {name: transfer, mountPath: /kit, readOnly: true}
+        - {name: transfer, mountPath: /entry/request.py, subPath: request.py, readOnly: true}
+        - {name: legacy, mountPath: /legacy, readOnly: true}
+        - {name: trust, mountPath: /trust}
+        - {name: inbox, mountPath: /inbox}
+        - {name: state, mountPath: /volume}
+        - {name: transient, mountPath: /scratch}
+      - name: activate
+        image: docker.io/beclab/harveyff-olares-agent-migration:2.0.0-r6@sha256:3d01efb11c78ede59704e8ee72edb3153c80b487b857178afa2ea819448c3a32
+        securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
+        command: ["python3","-I","-B","/migration/boot.py","activate","oc"]
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {cpu: '2', memory: 768Mi}
+        volumeMounts:
+        - {name: migration, mountPath: /native}
+        - {name: inbox, mountPath: /inbox}
+        - {name: state, mountPath: /volume}
+        - {name: transient, mountPath: /scratch}
+        - {name: boot, mountPath: /boot/seed, subPath: seed, readOnly: true}
+      - name: validate-gateway
+        image: docker.io/openclaw/openclaw:2026.12.13@sha256:9e97ea5550ee4ebfc5074ab11b137a77fbd685058b84813ea335c8205e4ea141
+        securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
+        command: ["/bin/sh", "-ec"]
+        args:
+        - |
+          umask 077
+          python3 -I -B /check/validate.py
+          # Sync only Olares-managed endpoints. Never recreate a user profile.
+          exec python3 -I -B - <<'PY'
+          import json, os, re, tempfile
+          from pathlib import Path
+          platform = json.loads(Path("/boot/seed").read_text())
+          path = Path("/home/node/.openclaw/live/openclaw.json")
+          if path.is_symlink() or not path.is_file():
+              raise SystemExit("Expected a regular profile config")
+          raw = path.read_text(encoding="utf-8-sig")
+          try:
+              cfg = json.loads(raw)
+          except json.JSONDecodeError:
+              # OpenClaw also accepts JSON5 profiles.
+              import subprocess
+              obj = subprocess.run(["node", "-e", "process.stdout.write(JSON.stringify(require('json5').parse(require('fs').readFileSync(0,'utf8'))))"],
+                                   cwd="/app", input=raw, text=True, capture_output=True)
+              if obj.returncode:
+                  raise SystemExit("Cannot read OpenClaw config. Original left intact.")
+              cfg = json.loads(obj.stdout)
+          ui = cfg.setdefault("gateway", {}).setdefault("controlUi", {})
+          origins = platform["gateway"]["controlUi"]["allowedOrigins"]
+          changed = ui.get("allowedOrigins") != origins
+          ui["allowedOrigins"] = origins
+          model = cfg.get("models", {}).get("providers", {}).get("olares", {})
+          url = platform["models"]["providers"]["olares"]["baseUrl"]
+          old = model.get("baseUrl") if isinstance(model, dict) else None
+          if (isinstance(old, str) and model.get("apiKey") == "olares"
+                  and re.fullmatch(r"https://router[.][a-zA-Z0-9.-]+/v1/?", old) and old != url):
+              model["baseUrl"] = url
+              changed = True
+          import sys
+          sys.path.insert(0, "/check")
+          from workspace import activate
+          changed = activate(path.parent, cfg) or changed
+          skill_dirs = cfg.setdefault("skills", {}).setdefault("load", {}).setdefault("extraDirs", [])
+          if "/remote/skills" not in skill_dirs:
+              skill_dirs.append("/remote/skills")
+              changed = True
+          if changed:
+              with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
+                  try:
+                      json.dump(cfg, f, ensure_ascii=False, indent=2, allow_nan=False)
+                      f.flush()
+                      os.fsync(f.fileno())
+                  except BaseException:
+                      os.unlink(f.name)
+                      raise
+              os.replace(f.name, path)
+              print("Updated Olares profile endpoints")
+          PY
+        resources:
+          requests: {cpu: 500m, memory: 1408Mi}
+          limits: {cpu: '4', memory: 4Gi}
+        volumeMounts:
+        - {name: legacy-home, mountPath: /legacy-home, readOnly: true}
+        - {name: transfer, mountPath: /check/workspace.py, subPath: workspace.py, readOnly: true}
+        - {name: transfer, mountPath: /check/validate.py, subPath: validate.py, readOnly: true}
+        - {name: transfer, mountPath: /check/attachments.mjs, subPath: attachments.mjs, readOnly: true}
+        - {name: migration, mountPath: /migration, readOnly: true}
+        - {name: boot, mountPath: /boot/seed, subPath: seed, readOnly: true}
+        - {name: inbox, mountPath: /inbox}
+        - {name: state, mountPath: /home/node/.openclaw}
+        - {name: transient, mountPath: /tmp, subPath: private}
+      - name: ssh-client
+        image: docker.io/beclab/harveyff-olares-agent-sandbox:3.10.0-openclaw@sha256:833d764aece467815a4b5da5c313ead04d72593520fcc7c851ed4b0e86f945bf
+        securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}
+        command: [sh, -ec]
+        args:
+        - |
+          umask 077
+          # The remote volume is ephemeral. User skills and CLI profiles stay separate.
+          cp -Rf /opt/olares/skills /remote/
+          cp -f /opt/olares/remote-cli /remote/olares-cli
+          chmod 500 /remote/olares-cli
+          test ! -L /state/ssh-client
+          if ! test -s /state/ssh-client; then
+            ssh-keygen -q -t ed25519 -N '' -C agent -f /remote/client
+            cp /remote/client /state/.new-client
+            mv /state/.new-client /state/ssh-client
+          fi
+          chmod 600 /state/ssh-client
+          cp /state/ssh-client /remote/id
+          ssh-keygen -y -f /remote/id > /remote/client.pub
+          rm -f /trust/.client-pub.tmp
+          cp /remote/client.pub /trust/.client-pub.tmp
+          chmod 644 /trust/.client-pub.tmp
+          mv /trust/.client-pub.tmp /trust/client.pub
+          for i in $(seq 1 180); do
+            test ! -s /trust/host.pub || break
+            sleep 1
+          done
+          test ! -L /trust/host.pub
+          awk '$1=="ssh-ed25519" && $2 ~ /^[A-Za-z0-9+\/=]+$/ && NF<=3 {print "[sandbox]:2222", $1, $2; ok++} END {if (ok!=1 || NR!=1) exit 1}' /trust/host.pub > /remote/known_hosts
+        volumeMounts:
+        - {name: state, mountPath: /state}
+        - {name: trust, mountPath: /trust}
+        - {name: remote, mountPath: /remote}
+      containers:
+      - name: agent
+        image: docker.io/openclaw/openclaw:2026.12.13@sha256:9e97ea5550ee4ebfc5074ab11b137a77fbd685058b84813ea335c8205e4ea141
+        securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
+        command: ["python3", "-IB", "/native/supervise.py"]
+        env:
+        - name: OPENCLAW_GATEWAY_PASSWORD
+          valueFrom: {secretKeyRef: {name: cli-local, key: credential}}
+        {{- if (index $oe "GOG_KEYRING_PASSWORD") }}
+        - name: GOG_KEYRING_PASSWORD
+          valueFrom: {secretKeyRef: {name: bootstrap, key: GOG_KEYRING_PASSWORD}}
+        {{- end }}
+        - {name: XDG_CACHE_HOME, value: /tmp/agent-cache}
+        - {name: XDG_CONFIG_HOME, value: /tmp/agent-config}
+        - {"name": "OPENCLAW_STATE_DIR", "value": "/home/node/.openclaw/live"}
+        - {"name": "HOME", "value": "/home/node"}
+        - {"name": "PIP_CACHE_DIR", "value": "/tmp/agent-cache/pip"}
+        - {"name": "UV_CACHE_DIR", "value": "/tmp/agent-cache/uv"}
+        - {"name": "npm_config_cache", "value": "/tmp/agent-cache/npm"}
+        startupProbe:
+          exec: {command: ["node", "-e", "fetch('http://127.0.0.1:18789/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]}
+          periodSeconds: 5
+          timeoutSeconds: 4
+          failureThreshold: 60
+        livenessProbe:
+          exec: {command: ["node", "-e", "fetch('http://127.0.0.1:18789/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]}
+          periodSeconds: 30
+          timeoutSeconds: 6
+          failureThreshold: 5
+        volumeMounts:
+        - {name: state, mountPath: /home/node/.openclaw}
+        - {name: transient, mountPath: /tmp, subPath: private}
+        - {name: migration, mountPath: /native, readOnly: true}
+        - {name: transfer, mountPath: /opt/olares/transfer.py, subPath: transfer.py, readOnly: true}
+        - {name: remote, mountPath: /remote, readOnly: true}
+        - {name: remote, mountPath: /usr/local/bin/olares-cli, subPath: olares-cli, readOnly: true}
+        - {name: remote, mountPath: /etc/ssh/ssh_known_hosts, subPath: known_hosts, readOnly: true}
+        resources:
+          requests: {cpu: 500m, memory: 1408Mi}
+          limits: {cpu: '4', memory: 4Gi}
+      - name: exchange
+        image: docker.io/beclab/harveyff-olares-agent-sandbox:3.10.0-openclaw@sha256:833d764aece467815a4b5da5c313ead04d72593520fcc7c851ed4b0e86f945bf
+        command: ["python3","-I","-B","/opt/bridge/bridge.py"]
+        env:
+        - {name: RELAY, value: "{{ $relay }}"}
+        securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}, seccompProfile: {type: RuntimeDefault}}
+        resources:
+          requests: {cpu: 20m, memory: 32Mi}
+          limits: {cpu: 400m, memory: 160Mi}
+        readinessProbe:
+          exec: {command: ["python3","-I","-B","-c","import socket;socket.create_connection(('127.0.0.1',9274),2).close()"]}
+          periodSeconds: 15
+          timeoutSeconds: 5
+        volumeMounts:
+        - {name: remote, mountPath: /remote/id, subPath: id, readOnly: true}
+        - {name: remote, mountPath: /remote/known_hosts, subPath: known_hosts, readOnly: true}
+        - {name: transfer, mountPath: /opt/bridge, readOnly: true}
+        - {name: exchange-tmp, mountPath: /tmp}
+      - name: ingress
+        image: docker.io/library/nginx:1.30.9-alpine@sha256:f4d899d80aace5e118306956588eb256be0a1bcac97058d98e4788cd1c9082d5
+        securityContext: {runAsNonRoot: true, runAsUser: 101, runAsGroup: 101, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, seccompProfile: {type: RuntimeDefault}}
+        command: ["/bin/sh", "-ec"]
+        args:
+        - |
+          awk '$1=="nameserver" && $2 ~ /^[0-9.]+$/ {print "resolver " $2 " valid=60s ipv6=off; resolver_timeout 4s;"; exit}' /etc/resolv.conf > /tmp/resolver.conf
+          exec nginx -c /boot/nginx.conf -g "daemon off;"
+        ports: [{name: http, containerPort: 8080}, {name: terminal, containerPort: 8081}]
+        livenessProbe: {exec: {command: ["wget","-q","-O","/dev/null","http://127.0.0.1:18081/_live"]}, periodSeconds: 30, timeoutSeconds: 5}
+        readinessProbe: {exec: {command: ["wget","-q","-O","/dev/null","http://127.0.0.1:18081/_ready"]}, periodSeconds: 5, timeoutSeconds: 4}
+        volumeMounts:
+        - {name: boot, mountPath: /boot/nginx.conf, subPath: nginx.conf, readOnly: true}
+        - {name: tmp, mountPath: /tmp}
+        resources:
+          requests: {cpu: 25m, memory: 32Mi}
+          limits: {cpu: 250m, memory: 128Mi}
+      volumes:
+      - name: legacy
+        emptyDir: {}
+      - name: migration
+        emptyDir: {sizeLimit: 8Mi}
+      - name: trust
+        hostPath: {path: "{{ .Values.userspace.appData }}/ssh-public", type: DirectoryOrCreate}
+      - name: inbox
+        hostPath: {path: "{{ .Values.userspace.appData }}/migration", type: DirectoryOrCreate}
+      - name: exchange-tmp
+        emptyDir: {medium: Memory, sizeLimit: 16Mi}
+      - name: transfer
+        configMap: {name: sandbox-transfer}
+      - name: remote
+        emptyDir: {medium: Memory, sizeLimit: 8Mi}
+      - name: transient
+        emptyDir: {sizeLimit: 3Gi}
+      - name: tmp
+        emptyDir: {sizeLimit: 256Mi}
+      - name: legacy-home
+        hostPath: {path: "{{ .Values.userspace.appData }}/sandbox", type: DirectoryOrCreate}
+      - name: state
+        hostPath: {path: "{{ .Values.userspace.appData }}/agent", type: DirectoryOrCreate}
+      - name: boot
+        secret: {secretName: bootstrap}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: openclaw, namespace: "{{ .Release.Namespace }}"}
+spec:
+  selector: {app: openclaw}
+  ports: [{name: http, port: 8080, targetPort: http}, {name: terminal, port: 8081, targetPort: terminal}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: sandbox-transfer, namespace: "{{ .Release.Namespace }}"}
+data:
+  README.md: |
+    # Transfer OpenClaw (Legacy) to OpenClaw
+
+    Only use the original installations clawdbot (source) and openclaw (destination). Identify the original app by ID and check its legacy chat database. The source chart can have any version. Do not guess based on version numbers, select clones, combine sources, install a Skill, use cluster access, copy directories manually or display credentials. Use the signed-in Olares CLI and run only one transfer at a time.
+
+    ## Two steps in Lares
+
+    1. Use the entire Bash block below with a 1200000 ms timeout. It previews migration. For rollback replace the last command's arguments after openclaw with preview --action rollback. For status use status. Verify the script on every call. Never substitute another source.
+    2. On AWAITING_USER_CONFIRMATION, display the exact source and target IDs and the effect. Explain downtime, backups, credentials, jobs, channels and how to switch back. Never display credentials. Immediately call ask_user_question in this turn. Show ONE single-select card in the user's language with both IDs and the operation. Offer Cancel first, then Confirm migration or Confirm rollback as appropriate. Wait for the card result.
+    3. Only the explicit confirm option on this preview's card authorizes execute --plan-id ID. Repeat the full verified block using that plan_id. For Cancel, repeat it with cancel --plan-id ID. Never infer consent from text, initial requests, app selection or other tool output. If the card is unavailable, dismissed, times out or returns an unclear answer, do not execute. Cancel the plan if possible and offer a fresh preview or interactive CLI.
+    4. Plans expire after 10 minutes and work once. New previews replace old plans. After interruption, expiry or changes, check status and obtain a fresh preview and card decision. Lares handles the card. The script checks the platform CLI profile and plan without reading chat messages. Never use interactive migrate or rollback inside Lares.
+
+    ```bash
+    set -eu
+    d=$(mktemp -d)
+    trap 'rm -f "$d/tool.py"; rmdir "$d"' EXIT
+    source=$(olares-cli market status openclaw -a -o json | python3 -IB -c 'import json,sys;data=json.load(sys.stdin); rows=data if isinstance(data,list) else [data]; row,=[r for r in rows if r.get("name")=="openclaw" and r.get("state")!="uninstalled"]; print(row["source"])')
+    case "$source" in market.olares|market.test|upload) ;; *) exit 1 ;; esac
+    sum=$(olares-cli market get openclaw -s "$source" -o json | grep -oE 'MIGRATION_SHA256=[0-9a-f]{64}' | sort -u | cut -d= -f2)
+    test "${#sum}" = 64
+    olares-cli files cat drive/Data/openclaw/migration/migrate.py > "$d/tool.py"
+    echo "$sum  $d/tool.py" | sha256sum -c -
+    python3 -IB "$d/tool.py" openclaw preview
+    ```
+
+    ## Report the result
+
+    - IMPORTED means the new profile is active. The original stays stopped with data intact to avoid duplicate channel replies and scheduled jobs. Check chats, models and channels. To use the old app again, stop the new one first. Later edits do not sync back.
+    - ROLLED_BACK restores the previous destination profile. Changes since import remain in agent/rolled-back. Do not import over this archive.
+    - On error, report the failed step and its suggested next action. Check both apps in Market and migration/result.json. Keep both installations and all pending files. Wait for the prior command to exit. Retry only the same action after resolving a transient problem. For REJECTED or a receipt mismatch, stop and contact support with status and phase only. Never share snapshots or keys.
+
+    ## Remote CLI
+
+    Use the same verified script in a signed-in interactive terminal. Run python3 migrate.py openclaw migrate or python3 migrate.py openclaw rollback. Review the pair and type the exact action and target ID shown. Enter cancels. Never pipe confirmation or use --confirm.
+  migrate.py: |
+{{ .Files.Get "migration/migrate.py" | trimSuffix "\n" | indent 4 }}
+  attachments.mjs: |
+{{ .Files.Get "migration/attachments.mjs" | indent 4 }}
+  workspace.py: |
+{{ .Files.Get "migration/workspace.py" | indent 4 }}
+  validate.py: |
+{{ .Files.Get "migration/validate.py" | indent 4 }}
+  request.py: |
+    """Offline receive hook. Only a completed, explicitly requested snapshot may replace live."""
+    import json
+    import os
+    import re
+    import shutil
+    import stat
+    import sys
+    import tempfile
+    import zipfile
+    import uuid
+    from pathlib import Path
+
+    sys.path.insert(0, "/migration")
+    import boot
+
+
+    def check(ok, reason):
+        if not ok:
+            raise ValueError(reason)
+
+
+    def extract(snapshot, dest, folder, database):
+        seen = set()
+        with zipfile.ZipFile(snapshot) as z:
+            entries = z.infolist()
+            size = sum(f.file_size for f in entries)
+            check(len(entries) <= boot.MAX_FILES and size <= boot.LIMIT, "snapshot-limit")
+            boot.space(dest, 3 * size + 67108864, "import")
+            for entry in entries:
+                parts = entry.filename.rstrip("/").split("/")
+                check(parts[0] == folder and not {"", ".", ".."}.intersection(parts)
+                      and "\\" not in entry.filename, "unsafe-path")
+                kind = stat.S_IFMT(entry.external_attr >> 16)
+                if entry.is_dir() or kind == stat.S_IFLNK:
+                    continue
+                check(kind in (0, stat.S_IFREG) and len(parts) > 1, "invalid-entry")
+                path = dest.joinpath(*parts[1:])
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(entry) as src, path.open("xb") as out:
+                    shutil.copyfileobj(src, out, 65536)
+                check(path.stat().st_size == entry.file_size, "incomplete")
+                seen.add("/".join(parts[1:]))
+        check(database in seen and (dest / database).stat().st_size > 0, "missing-history")
+
+
+    def main(app):
+        os.umask(0o077)
+        box, live, previous = boot.inbox, boot.live, boot.previous
+        # Olares can pre-create a root-owned mount point on fresh installs.
+        # Preserve that empty placeholder so activate can create a private profile.
+        mount = live / "workspace"
+        if (not live.is_symlink() and live.is_dir() and not mount.is_symlink()
+                and mount.is_dir() and list(live.iterdir()) == [mount]
+                and not any(mount.iterdir()) and live.stat().st_uid != os.getuid()):
+            live.rename(boot.volume / (".empty-mount-" + uuid.uuid4().hex))
+        # Advertise the protocol only to user-authorized Files clients.
+        boot.atomic(box / "import-v1", app, 0o640)
+        for name in ("README.md", "migrate.py"):
+            boot.atomic(box / name, (Path("/kit") / name).read_text(), 0o640)
+        request = box / "import.request"
+        if not request.exists() or (live.exists() and previous.exists()) or boot.archive.exists():
+            os.execv(sys.executable, [sys.executable, "-IB", "/migration/boot.py", "receive", app])
+        check(request.is_file() and not request.is_symlink() and request.stat().st_size <= 96, "request")
+        token = request.read_text().strip()
+        check(re.fullmatch(r"[a-f0-9]{32}", token), "request-id")
+        check(not any(p.name.startswith(("restore-", "rollback-")) or p.name == "backup"
+                      for p in box.iterdir()), "conflicting-request")
+        check(not (boot.volume / ".restore-transaction.json").exists(), "restore-in-progress")
+        check(not live.is_symlink() and not previous.is_symlink(), "profile-link")
+        check(live.is_dir() != previous.is_dir(), "profile-conflict")
+        check(not (boot.volume / "rejected").exists(), "needs-recovery")
+        snapshot = box / ("snapshot-" + token + ".zip")
+        check(snapshot.is_file() and not snapshot.is_symlink()
+              and snapshot.stat().st_size <= boot.LIMIT, "invalid-snapshot")
+        folder, db = ("config", boot.AGENT_DB) if app == "oc" else ("home", "state.db")
+        with tempfile.TemporaryDirectory(dir=boot.scratch) as temp:
+            root = Path(temp)
+            boot.legacy = root / "source"
+            boot.legacy.mkdir()
+            extract(snapshot, boot.legacy, folder, db)
+            # Pass incoming chat files through the same filtering, checksums and
+            # activation as workspace files. Never merge unrelated media caches.
+            inbound = boot.legacy / "media/inbound"
+            transit = boot.legacy / "workspace/olares-inbound-transfer"
+            check(not transit.exists(), "reserved-transfer-path")
+            if inbound.is_dir():
+                transit.parent.mkdir(exist_ok=True)
+                inbound.rename(transit)
+            # Validate before parking the current profile. Retry with the same snapshot
+            # if the pod stops between rename and activation.
+            if live.exists():
+                boot.receive(app)
+                check(not (boot.scratch / "action").exists(), "busy")
+                with tempfile.TemporaryDirectory(dir=boot.scratch) as work:
+                    code = boot.capture(app, Path(work))
+                boot.atomic(boot.scratch / "action", "import-" + code)
+            else:
+                boot.receive(app)
+                code = (boot.scratch / "action").read_text().removeprefix("import-")
+            check(re.fullmatch(r"[a-f0-9]{64}", code), "invalid-snapshot-id")
+            boot.atomic(box / "import-receipt.json", json.dumps(dict(request=token, id=code)), 0o640)
+            if live.exists():
+                live.rename(previous)
+                boot.sync_dir(boot.volume)
+
+
+    if __name__ == "__main__":
+        try:
+            main(sys.argv[1])
+        except Exception as error:
+            boot.report("REJECTED", phase="cross-app", reason=type(error).__name__)
+            # Quarantine a bad request only before the first rename. Never bootstrap
+            # an empty profile over an interrupted activation.
+            if (boot.live.is_dir() and not boot.live.is_symlink()
+                    and not boot.previous.exists() and not boot.archive.exists()):
+                request = boot.inbox / "import.request"
+                if request.is_file() and not request.is_symlink():
+                    request.rename(boot.inbox / ("invalid-" + uuid.uuid4().hex))
+                    boot.sync_dir(boot.inbox)
+                    os.execv(sys.executable, [sys.executable, "-IB", "/migration/boot.py",
+                                              "receive", sys.argv[1]])
+            raise SystemExit("Import stopped. Keep both profiles and check the snapshot.")
+
+  transfer.py: |
+    """Bounded, explicit, single-file exchange between designated folders."""
+    import hashlib,os,re,shlex,stat,subprocess,sys
+    from pathlib import Path
+    LIMIT=8*1024*1024
+    def valid(name):
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(?:txt|csv|json|md|pdf|png|jpg|whl|tgz)',name):
+            raise ValueError("Unsupported file name")
+    def directory(base):
+        root=os.open(base,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            try:os.mkdir('exchange',0o700,dir_fd=root)
+            except FileExistsError:pass
+            return os.open('exchange',os.O_DIRECTORY|os.O_NOFOLLOW|os.O_RDONLY,dir_fd=root)
+        finally:os.close(root)
+    def receive(fd,name,blob):
+        valid(name)
+        if len(blob)>LIMIT:raise ValueError('Too large')
+        import secrets
+        tmp='.incoming-'+secrets.token_hex(16)
+        with os.fdopen(os.open(tmp,os.O_CREAT|os.O_WRONLY|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd),'wb') as f:
+            try:
+                f.write(blob)
+                f.flush()
+                os.link(tmp,name,src_dir_fd=fd,dst_dir_fd=fd,follow_symlinks=False)
+            finally:os.unlink(tmp,dir_fd=fd)
+    def send(fd,name):
+        valid(name)
+        with os.fdopen(os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd),'rb') as f:
+            st=os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>LIMIT:raise ValueError("Invalid file")
+            data=f.read(LIMIT+1)
+            if len(data)>LIMIT:raise ValueError('Too large')
+            return data
+    def worker(action,name):
+        fd=directory('/home/sandbox/workspace')
+        if action=='put':
+            data=sys.stdin.buffer.read(LIMIT+1)
+            receive(fd,name,data)
+            print(hashlib.sha256(data).hexdigest())
+        else:sys.stdout.buffer.write(send(fd,name))
+    # local client
+    def transfer(action,name):
+        valid(name)
+        if action not in ('put','get'):raise ValueError(action)
+        fd=directory(Path(os.environ.get('OPENCLAW_STATE_DIR') or os.environ['HERMES_HOME'])/'workspace')
+        try:
+            src=Path(__file__).read_text().split('# local client')[0]+'\nworker(*sys.argv[1:])'
+            cmd=['ssh','-T','-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=/remote/known_hosts','-o','ConnectTimeout=8','-i','/remote/id','-p','2222','sandbox@sandbox',shlex.join(['python3','-I','-c',src,action,name])]
+            blob=send(fd,name) if action=='put' else b''
+            import tempfile
+            with tempfile.TemporaryFile() as f:
+                def bound():
+                    import resource
+                    resource.setrlimit(resource.RLIMIT_FSIZE,(LIMIT+1,LIMIT+1))
+                subprocess.run(cmd,input=blob,stdout=f,check=True,timeout=45,preexec_fn=bound)
+                f.seek(0)
+                reply=f.read(LIMIT+1)
+            if action=='get':
+                receive(fd,name,reply)
+                blob=reply
+            digest=hashlib.sha256(blob).hexdigest()
+            if action=='put' and reply.strip()!=digest.encode():raise ValueError('Checksum mismatch')
+            print(action,name,len(blob),digest)
+        finally:os.close(fd)
+    if __name__=='__main__':transfer(*sys.argv[1:])
+
+  bridge.py: |
+    """Loopback-only attachment relay, read-only filesystem except for bounded tmpfs."""
+    import hashlib,hmac,os,shlex,subprocess,sys,tempfile,resource,socket
+    from http.server import BaseHTTPRequestHandler,HTTPServer
+    from pathlib import Path
+    from importlib.util import spec_from_file_location,module_from_spec
+    spec=spec_from_file_location('transfer','/opt/bridge/transfer.py')
+    t=module_from_spec(spec)
+    spec.loader.exec_module(t)
+    worker=Path(spec.origin).read_text().split('# local client')[0]+'\nworker(*sys.argv[1:])'
+    ssh=['ssh','-T','-o','BatchMode=yes','-o','IdentitiesOnly=yes','-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=/remote/known_hosts','-o','ConnectTimeout=6','-i','/remote/id','-p','2222','sandbox@sandbox']
+    def bound():
+        resource.setrlimit(resource.RLIMIT_FSIZE,(t.LIMIT+1,t.LIMIT+1))
+    def call(action,name,data):
+        with tempfile.TemporaryFile() as f:
+            r=subprocess.run(ssh+[shlex.join(['python3','-I','-c',worker,action,name])],input=data,stdout=f,stderr=subprocess.DEVNULL,timeout=35,preexec_fn=bound)
+            if r.returncode:
+                return (503 if r.returncode==255 else (409 if action=='put' else 404)),b''
+            f.seek(0)
+            reply=f.read(t.LIMIT+1)
+            if len(reply)>t.LIMIT: return 413,b''
+            if action=='put':
+                if reply.strip()!=hashlib.sha256(data).hexdigest().encode():return 502,b''
+                return 201,b''
+            return 200,reply
+    class Handler(BaseHTTPRequestHandler):
+        timeout=12
+        def log_message(self,*args):pass
+        def reply(self,code,data=b'',mime='application/octet-stream',file=None):
+            self.send_response(code)
+            self.send_header('Content-Type',mime)
+            self.send_header('Content-Length',str(len(data)))
+            self.send_header('X-Content-Type-Options','nosniff')
+            if file:self.send_header('Content-Disposition','attachment; filename="'+file+'"')
+            self.end_headers()
+            self.wfile.write(data)
+        def do_GET(self):
+            if self.path!='/_exchange/panel.js':return self.reply(404)
+            self.reply(200,Path('/opt/bridge/panel.js').read_bytes(),'application/javascript; charset=utf-8')
+        def do_POST(self):
+            if not hmac.compare_digest(self.headers.get('X-Relay','').encode(),os.environ['RELAY'].encode()) or self.headers.get('X-Exchange')!='1':
+                return self.reply(403)
+            try:
+                _,prefix,action,name=self.path.split('/')
+                if prefix!='_exchange' or action not in ['put','get'] or self.headers.get('Transfer-Encoding'):raise ValueError()
+                t.valid(name)
+                size=int(self.headers.get('Content-Length','0'))
+                if size<0 or size>t.LIMIT or (action=='get' and size):return self.reply(413)
+                data=self.rfile.read(size)
+                if len(data)!=size:raise ValueError()
+                code,result=call(action,name,data)
+            except ValueError:return self.reply(400)
+            except (OSError,subprocess.TimeoutExpired):return self.reply(503)
+            self.reply(code,result,file=name if code==200 else None)
+    import signal
+    stopping=False
+    def request_stop(signum,frame):
+        global stopping
+        stopping=True
+    signal.signal(signal.SIGTERM,request_stop)
+    with HTTPServer(('127.0.0.1',9274),Handler) as server:
+        server.timeout=0.5
+        while not stopping:
+            server.handle_request()
+    print('exchange stopped cleanly',flush=True)
+
+
+  panel.js: |
+    (() => {
+     if(document.querySelector('olares-exchange'))return;
+     const i18n={
+      "en": [
+       "Attachments",
+       "Close",
+       "Sandbox files",
+       "Up to 8 MiB each. All chats in this instance share these files. Paste the uploaded path in your chat.",
+       "Choose file",
+       "Upload to sandbox",
+       "Copy path",
+       "Retrieve a generated file",
+       "e.g. result.csv",
+       "Output filename",
+       "Download",
+       "Ask the agent to save results in ",
+       "File exceeds 8 MiB",
+       "Check file name and type. Supported formats include ",
+       "Transferring…",
+       "Name in use or write denied",
+       "File missing or read denied",
+       "Sign in again",
+       "File too large",
+       "Transfer failed. Check the sandbox connection.",
+       "Uploaded ",
+       "Copied ",
+       "Copy manually ",
+       "Download requested for ",
+       "Select a file first"
+      ],
+      "de": [
+       "Anhänge",
+       "Schließen",
+       "Sandbox-Dateien",
+       "Bis zu 8 MiB pro Datei. Alle Chats dieser Instanz teilen die Dateien. Pfad nach dem Hochladen in den Chat kopieren.",
+       "Datei wählen",
+       "In Sandbox hochladen",
+       "Pfad kopieren",
+       "Erstellte Datei abrufen",
+       "z. B. result.csv",
+       "Dateiname",
+       "Herunterladen",
+       "Ergebnisse hier speichern lassen ",
+       "Datei über 8 MiB",
+       "Namen und Typ prüfen. Erlaubt sind ",
+       "Übertragung…",
+       "Name belegt oder Schreiben verweigert",
+       "Datei fehlt oder Lesen verweigert",
+       "Erneut anmelden",
+       "Datei zu groß",
+       "Übertragung fehlgeschlagen. Sandbox-Verbindung prüfen.",
+       "Hochgeladen ",
+       "Kopiert ",
+       "Manuell kopieren ",
+       "Download angefordert für ",
+       "Zuerst eine Datei auswählen"
+      ],
+      "es": [
+       "Adjuntos",
+       "Cerrar",
+       "Archivos del entorno aislado",
+       "Hasta 8 MiB por archivo. Los chats de esta instancia comparten los archivos. Pega la ruta en el chat.",
+       "Elegir archivo",
+       "Subir archivo",
+       "Copiar ruta",
+       "Recuperar un archivo generado",
+       "p. ej. result.csv",
+       "Nombre del archivo",
+       "Descargar",
+       "Pide al agente que guarde los resultados en ",
+       "El archivo supera 8 MiB",
+       "Comprueba el nombre y el tipo. Se admiten ",
+       "Transfiriendo…",
+       "Nombre en uso o escritura denegada",
+       "No se encuentra el archivo o no se puede leer",
+       "Vuelve a iniciar sesión",
+       "Archivo demasiado grande",
+       "Error de transferencia. Comprueba la conexión.",
+       "Subido ",
+       "Copiado ",
+       "Copia a mano ",
+       "Descarga solicitada de ",
+       "Selecciona un archivo"
+      ],
+      "fr": [
+       "Pièces jointes",
+       "Fermer",
+       "Fichiers du bac à sable",
+       "8 Mio par fichier. Tous les chats de cette instance partagent les fichiers. Collez le chemin dans le chat.",
+       "Choisir un fichier",
+       "Importer",
+       "Copier le chemin",
+       "Récupérer un fichier généré",
+       "p. ex. result.csv",
+       "Nom du fichier",
+       "Télécharger",
+       "Demandez à l’agent d’enregistrer le résultat dans ",
+       "Fichier supérieur à 8 Mio",
+       "Vérifiez le nom et le type. Formats acceptés ",
+       "Transfert…",
+       "Nom déjà utilisé ou écriture refusée",
+       "Fichier introuvable ou lecture refusée",
+       "Reconnectez-vous",
+       "Fichier trop volumineux",
+       "Échec du transfert. Vérifiez la connexion.",
+       "Fichier importé ",
+       "Chemin copié ",
+       "Copiez manuellement ",
+       "Téléchargement demandé pour ",
+       "Choisissez un fichier"
+      ],
+      "it": [
+       "Allegati",
+       "Chiudi",
+       "File della sandbox",
+       "Fino a 8 MiB per file. I file sono condivisi tra le chat di questa istanza. Incolla il percorso nella chat.",
+       "Scegli file",
+       "Carica nella sandbox",
+       "Copia percorso",
+       "Recupera un file generato",
+       "ad es. result.csv",
+       "Nome del file",
+       "Scarica",
+       "Chiedi di salvare il risultato in ",
+       "Il file supera 8 MiB",
+       "Verifica nome e tipo. Formati ammessi ",
+       "Trasferimento…",
+       "Nome in uso o scrittura negata",
+       "File non trovato o lettura negata",
+       "Accedi di nuovo",
+       "File troppo grande",
+       "Trasferimento non riuscito. Verifica la connessione.",
+       "Caricato ",
+       "Copiato ",
+       "Copia manualmente ",
+       "Download richiesto per ",
+       "Seleziona un file"
+      ],
+      "ja": [
+       "添付ファイル",
+       "閉じる",
+       "サンドボックスのファイル",
+       "1 ファイル 8 MiB まで。このインスタンス内の会話で共有されます。アップロード後、会話にパスを貼り付けてください。",
+       "ファイルを選択",
+       "アップロード",
+       "パスをコピー",
+       "作成したファイルを取得",
+       "例 result.csv",
+       "出力ファイル名",
+       "ダウンロード",
+       "保存先を指定してください ",
+       "8 MiB を超えています",
+       "ファイル名と形式を確認してください。対応形式 ",
+       "転送中…",
+       "同名のファイルがあるか、書き込みが拒否されました",
+       "ファイルが見つからないか、読み取りが拒否されました",
+       "再度ログインしてください",
+       "ファイルが大きすぎます",
+       "転送できません。接続を確認してください。",
+       "アップロード済み ",
+       "コピー済み ",
+       "手動でコピー ",
+       "ダウンロード要求済み ",
+       "ファイルを選択してください"
+      ],
+      "zh": [
+       "沙盒附件",
+       "收起",
+       "沙盒文件交换",
+       "单个文件 ≤ 8 MiB · 同一应用的会话共享。上传后复制路径到对话。",
+       "选择沙盒附件",
+       "上传到沙盒",
+       "复制路径",
+       "取回沙盒生成的文件",
+       "例如 result.csv",
+       "结果文件名",
+       "下载文件",
+       "请让助手把结果写到 ",
+       "文件超过 8 MiB",
+       "请检查文件名和类型。支持 ",
+       "传输中…",
+       "同名文件已存在或写入被拒绝",
+       "找不到文件或读取被拒绝",
+       "请重新登录",
+       "文件过大",
+       "传输失败，请检查沙盒连接",
+       "已上传 ",
+       "已复制 ",
+       "请手动复制 ",
+       "已请求下载 ",
+       "请先选择文件"
+      ]
+     };
+     const t=i18n[(navigator.language||document.documentElement.lang||'en').split('-')[0].toLowerCase()]||i18n.en;
+     const host=document.createElement('olares-exchange');
+     document.body.append(host);
+     const root=host.attachShadow({mode:'open'});
+     function el(tag,text,parent=root){
+       const n=document.createElement(tag);
+       n.textContent=text; parent.append(n);return n;
+     }
+     el('style',':host{position:fixed;right:12px;bottom:clamp(4px,calc(100dvh - 420px),96px);z-index:2147483000;font:14px/1.55 system-ui;color:#152e35}button,input{font:inherit;border:1px solid #bbcace;border-radius:9px;padding:7px 10px;background:#fff;color:inherit;max-width:100%;box-sizing:border-box}button{cursor:pointer}button:hover{background:#e6f5f3}button:disabled{opacity:.5}section{width:min(312px,84vw);padding:16px;box-sizing:border-box;background:white;border-radius:16px;box-shadow:0 6px 32px #102a4233;border:1px solid #dce5ea;max-height:min(65vh,calc(100dvh - 52px));overflow:auto}p{margin:8px 0}input{width:100%;margin:6px 0}small,output{display:block;overflow-wrap:anywhere;margin:8px 0}output{color:#075e58}button.primary{background:#09655e;color:white}button.open{box-shadow:0 2px 12px #102a4226;float:right}');
+     const box=el('section',''),toggle=el('button',t[0]);
+     toggle.className='open';box.hidden=true;
+     toggle.setAttribute('aria-expanded','false');toggle.onclick=()=>{box.hidden=!box.hidden;toggle.setAttribute('aria-expanded',String(!box.hidden));toggle.textContent=box.hidden?t[0]:t[1]};
+     el('strong',t[2],box);
+     el('small',t[3],box);
+     const input=el('input','',box);input.type='file';input.accept='.txt,.csv,.md,.json,.jpg,.png,.pdf,.whl,.tgz';input.setAttribute('aria-label',t[4]);
+     const put=el('button',t[5],box);put.className='primary';
+     const status=el('output','',box);status.setAttribute('aria-live','polite');
+     const copy=el('button',t[6],box);copy.hidden=true;
+     el('p',t[7],box);
+     const name=el('input','',box);name.placeholder=t[8];name.setAttribute('aria-label',t[9]);
+     const get=el('button',t[10],box);
+     const dir='/home/sandbox/workspace/exchange/';
+     el('small',t[11]+dir,box);
+     const valid=/^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(txt|csv|json|md|pdf|png|jpg|whl|tgz)$/;
+     async function run(file){
+       const up=!!file;
+       let n=up?file.name:name.value.trim();
+       if(up && file.size>8388608){status.textContent=t[12];return}
+       if(up && !valid.test(n) && input.accept.split(',').includes('.'+n.split('.').pop().toLowerCase()))
+         n='upload-'+crypto.randomUUID()+'.'+n.split('.').pop().toLowerCase();
+       if(!valid.test(n)){status.textContent=t[13]+input.accept;return}
+       put.disabled=get.disabled=true;copy.hidden=true;status.textContent=t[14];
+       try{
+         const r=await fetch('/_exchange/'+(up?'put/':'get/')+n,{method:'POST',body:file||null,headers:{'X-Exchange':'1'},redirect:'error',signal:AbortSignal.timeout(50000)});
+         if(r.status!==(up?201:200))throw Error(({409:t[15],404:t[16],403:t[17],413:t[18]})[r.status]||t[19]);
+         if(up){
+           const path=dir+n;status.textContent=t[20]+path;copy.hidden=false;
+           copy.onclick=async()=>{try{await navigator.clipboard.writeText(path);status.textContent=t[21]+path}catch{status.textContent=t[22]+path}};
+         }else{
+           if(!r.headers.get('Content-Disposition')?.startsWith('attachment;'))throw Error(t[17]);
+           const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download=n;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000);status.textContent=t[23]+n;
+         }
+       }catch(e){status.textContent=e.message}finally{put.disabled=get.disabled=false}
+     }
+     put.onclick=()=>input.files[0]?run(input.files[0]):status.textContent=t[24];
+     get.onclick=()=>run(null);
+    })();
