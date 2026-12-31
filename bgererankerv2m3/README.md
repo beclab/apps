@@ -60,7 +60,7 @@ Unified repo: https://huggingface.co/beclab/bge-reranker-v2-m3
 
 ## Device mounts
 
-- **intel / intel-gpu:** `/dev/dri`, `/sys/class/drm` (+ privileged)
+- **intel / intel-gpu:** Olares assigns the GPU through `gpu-inject`. The non-root engine uses supplemental group 993 for the render device. Verify the render group on other hosts.
 - **nvidia / nvidia-gb10:** Olares `gpu-inject` annotation
 
 ## Smoke test
@@ -78,5 +78,5 @@ curl -s http://<llm-init>:8090/v1/rerank \
 - The engine image must contain the hardware-selection refactor: `intel` requires an Intel `INTEGRATED` device and `intel-gpu` requires an Intel `DISCRETE` device. Missing matching devices must fail startup, rather than falling back to another GPU type or CPU. Verify the deployed image digest; a reused tag or cached old image is not evidence of compatibility.
 - Discrete mode adds the deployment `gpu-inject` annotation and pod `gpu.bytetrade.io/required-gpu-memory` / `limited-gpu-memory` annotations, matching the existing Intel discrete convention in `llamacppllmbasev3`. It does not request NVIDIA resources.
 - Initial discrete VRAM budget: 4096Mi required / 6144Mi limit. This is a starting deployment budget, not a measured Intel dGPU peak or a guarantee of hardware-enforced memory isolation. Validate against the target card, driver, Olares version and request sizes.
-- Both Intel modes retain the existing `/dev/dri`, `/sys/class/drm` mounts and privileged execution. All mounted devices may be visible; the runtime enforces the requested device type. This does not implement exclusive per-card assignment or multi-GPU load balancing.
+- The engine runs as UID 1000 without privileged access. The runtime checks that the selected GPU type matches the requested mode.
 - This chart change does not publish a new engine image. Target-host acceptance must verify OpenVINO detects a DISCRETE device, the engine becomes ready, and `/v1/rerank` through llm-init returns valid scores. Hardware and image compatibility require a real Intel dGPU test.
