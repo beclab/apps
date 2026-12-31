@@ -11,7 +11,8 @@
 {{- $useOpenVino := eq (include "jinaclipv2embed.useOpenVino" .) "true" -}}
 {{- $isNvidia := or (eq $gpuType "nvidia") (eq $gpuType "nvidia-gb10") -}}
 {{- $isGb10 := eq $gpuType "nvidia-gb10" -}}
-{{- $isIntelMode := eq $gpuType "intel" -}}
+{{- $isIntelDgpu := eq $gpuType "intel-gpu" -}}
+{{- $isIntelMode := or (eq $gpuType "intel") $isIntelDgpu -}}
 {{- $gpuObj := .Values.GPU | default dict -}}
 {{- $cudaMajor := $gpuObj.Cuda | default 12 -}}
 {{- $embedTag := include "jinaclipv2embed.embedTag" . -}}
@@ -30,14 +31,7 @@
 {{- $embedImage = printf "docker.io/beclab/embed-server:%s-onnx-cuda12" $embedTag -}}
 {{- end -}}
 {{- end -}}
-{{- $embedDevice := "cpu" -}}
-{{- if $useOpenVino -}}
-{{- $embedDevice = "igpu" -}}
-{{- else if $isNvidia -}}
-{{- $embedDevice = "cuda" -}}
-{{- end -}}
-{{- $needDri := $isIntelMode -}}
-{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name -}}
+{{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -46,7 +40,7 @@ metadata:
   namespace: '{{ .Release.Namespace }}'
   labels:
     io.kompose.service: embed-server
-  {{- if $isNvidia }}
+  {{- if or $isNvidia $isIntelMode }}
   annotations:
     applications.app.bytetrade.io/gpu-inject: "embed-server"
   {{- end }}
@@ -62,7 +56,16 @@ spec:
       labels:
         io.kompose.network/chrome-default: "true"
         io.kompose.service: embed-server
+{{- if $isIntelDgpu }}
+      annotations:
+        gpu.bytetrade.io/required-gpu-memory: "{{ $gpuMem }}"
+        gpu.bytetrade.io/limited-gpu-memory: "12288Mi"
+{{- end }}
     spec:
+{{- if $isIntelMode }}
+      securityContext:
+        supplementalGroups: [993, 994]
+{{- end }}
       restartPolicy: Always
       volumes:
         - name: hf-cache
@@ -77,26 +80,23 @@ spec:
           configMap:
             name: embed-server-wrappers
             defaultMode: 0555
-{{- if $needDri }}
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
-{{- end }}
       containers:
         - name: embed-server
           image: "{{ $embedImage }}"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/llm-init/wrappers/clipembed.sh"]
           env:
             - name: MODEL_ID
               value: "{{ $modelId }}"
-            - name: EMBED_DEVICE
-              value: "{{ $embedDevice }}"
+            - name: ACCELERATOR
+              value: "{{ $gpuType }}"
             - name: EMBED_HOST
               value: "0.0.0.0"
             - name: EMBED_PORT
@@ -142,16 +142,6 @@ spec:
             - name: wrappers
               mountPath: /llm-init/wrappers
               readOnly: true
-{{- if $needDri }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
-{{- end }}
-{{- if $needDri }}
-          securityContext:
-            privileged: true
-{{- end }}
           resources:
             requests:
               cpu: "{{ $cpuRequest }}"
