@@ -1,0 +1,359 @@
+# Scripts embedded in ConfigMap matching Beclab Strata chart layout.
+# Supports both Beclab (/opt/strata/.venv/bin/python) and upstream ghcr.io (/opt/strata/terminal/python/bin/python3) layouts.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-init-wrappers
+  namespace: {{ .Release.Namespace }}
+data:
+  strata.sh: |
+    #!/bin/sh
+    set -eu
+
+    ENGINE=strata
+    WRAPPER_COMMON=${WRAPPER_COMMON:-"$(dirname "$0")/common.sh"}
+    _common_copy=$(mktemp "${TMPDIR:-/tmp}/strata-common.XXXXXX")
+    _wc=0
+    while ! cp "$WRAPPER_COMMON" "$_common_copy" 2>/dev/null; do
+        if [ "$_wc" -ge "${WRAPPER_COMMON_WAIT:-3600}" ]; then
+            rm -f "$_common_copy"
+            printf '[wrapper] %s could not be read\n' "$WRAPPER_COMMON" >&2
+            exit 1
+        fi
+        printf '[wrapper] waiting for %s (elapsed=%ss)\n' "$WRAPPER_COMMON" "$_wc"
+        sleep 5
+        _wc=$((_wc + 5))
+    done
+    . "$_common_copy"
+    rm -f "$_common_copy"
+    unset _wc _common_copy
+
+    python_usable() {
+        [ -f "$1" ] || return 1
+        [ -x "$1" ] && return 0
+        "$1" -c 'pass' 2>/dev/null
+    }
+
+    resolve_python() {
+        if [ -n "${STRATA_PYTHON:-}" ] && python_usable "$STRATA_PYTHON"; then
+            printf '%s\n' "$STRATA_PYTHON"
+            return 0
+        fi
+        for cand in \
+            /opt/strata/.venv/bin/python \
+            /opt/strata/.venv/bin/python3 \
+            /opt/strata/terminal/python/bin/python3 \
+            /opt/strata/python/bin/python3 \
+            "$(command -v python3 2>/dev/null || true)"; do
+            if [ -n "$cand" ] && python_usable "$cand"; then
+                printf '%s\n' "$cand"
+                return 0
+            fi
+        done
+        printf '[wrapper] FATAL: no usable Python interpreter found under /opt/strata\n' >&2
+        return 1
+    }
+
+    resolve_root() {
+        if [ -n "${STRATA_ROOT:-}" ] && [ -f "$STRATA_ROOT/setup.py" ]; then
+            printf '%s\n' "$STRATA_ROOT"
+            return 0
+        fi
+        for cand in /opt/strata /opt/strata/terminal; do
+            if [ -f "$cand/setup.py" ] && [ -f "$cand/serve/server.py" ]; then
+                printf '%s\n' "$cand"
+                return 0
+            fi
+        done
+        printf '[wrapper] FATAL: neither /opt/strata nor /opt/strata/terminal contains setup.py + serve/server.py\n' >&2
+        return 1
+    }
+
+    wait_for_sentinel
+    wait_for_engine_args_handoff
+    MODEL_PATH=$(read_model_path)
+    STRATA_PYTHON=$(resolve_python)
+    STRATA_ROOT=$(resolve_root)
+    export MODEL_PATH STRATA_PYTHON STRATA_ROOT
+
+    run_strata() {
+        load_engine_args_from_handoff
+        export ENGINE_ARGS
+        exec "$STRATA_PYTHON" \
+            "${STRATA_LAUNCHER:-/llm-init/wrappers/prepare-strata.py}" "$@"
+    }
+
+    supervise_engine run_strata "$@"
+  prepare-strata.py: |
+    #!/usr/bin/env python3
+    """Prepare the Edge0-145B Q3_K pack for edge0-strata (Edge0's Strata fork), then exec serve/server.py.
+
+    The pack is a folder (model.json + *.bin + *.gguf + mtp/ + tokenizer/ + scales/) that llm-init downloaded
+    whole into the shared Hugging Face cache. This script links that snapshot into a pack directory under
+    /data, applies ENGINE_ARGS over the pack's own arguments, and starts the fork's server on it.
+    """
+    import hashlib
+    import json
+    import os
+    from pathlib import Path
+    import sys
+
+    PACK_REPO = 'Edge0/Edge0-145B-q3k'
+    PACK_REVISION = '7f199dec2c07b87cb0ebb0762d917e2e7f0d7bcd'
+    PACK_NAME = 'Edge0-145B-q3k'
+    PACK_MODEL_NAME = 'edge0-145b-q3k'
+
+    # Files and folders the engine needs from the snapshot (the rest: assets, README, docs).
+    REQUIRED_FILES = [
+        'model.json', 'dense.bin', 'experts.bin', 'latent_dense_q8.bin', 'ple-fp8.gguf',
+        'model-skeleton.gguf', 'profile.bin', 'labels.bin', 'index.txt', 'native_experts.txt',
+    ]
+    REQUIRED_DIRS = ['mtp', 'tokenizer']
+    SKIP_NAMES = {'assets', '.gitattributes', 'README.md', 'LICENSE', 'NOTICE', 'release-scope.json',
+                  'start.sh', 'model-bench.json', 'third-party'}
+
+    # Flags the engine takes a value for; ENGINE_ARGS may override the pack model.json's values.
+    VALUE_FLAGS = {
+        '--max-context', '--ctx', '--context', '--vram-reserve-mib', '--expert-cache', '--resident-budget-gib',
+        '--prefill', '--spec', '--spec-min-p', '--kv', '--kv-resident', '--pool-workers', '--parallel',
+        '--batch', '--slots', '--mtp-q4', '--conversation-cache-mib', '--ple-io', '--pcie-mode', '--pcie-frac',
+        '--expert-profile', '--threads', '--batch-size', '--ubatch-size',
+    }
+    BOOL_FLAGS = {'--mmap-experts', '--resident-experts', '--resident-pin', '--selfcheck'}
+
+
+    def resolve_strata_root(env=None):
+        env = os.environ if env is None else env
+        explicit = env.get('STRATA_ROOT', '').strip()
+        app_base = Path(env.get('STRATA_APP', '/opt/strata'))
+        candidates = []
+        if explicit:
+            p = Path(explicit)
+            candidates.extend([p, p / 'terminal'])
+        candidates.extend([app_base, app_base / 'terminal'])
+        seen = set()
+        for cand in candidates:
+            key = str(cand)
+            if key in seen:
+                continue
+            seen.add(key)
+            if (cand / 'setup.py').is_file() and (cand / 'serve' / 'server.py').is_file():
+                return cand
+        raise FileNotFoundError(f'Could not locate edge0-strata setup.py + serve/server.py under {[str(c) for c in candidates]}')
+
+
+    def find_engine(root, env=None):
+        env = os.environ if env is None else env
+        for cand in (env.get('STRATA_ENGINE_EXE', ''), str(Path(root) / 'engine' / 'strata'),
+                     str(Path(root) / 'strata'), str(Path(env.get('STRATA_APP', '/opt/strata')) / 'engine' / 'strata')):
+            if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
+                return Path(cand)
+        raise FileNotFoundError('edge0-strata engine binary not found (expected /opt/strata/engine/strata)')
+
+
+    def hub_candidates(model_path, env=None):
+        env = os.environ if env is None else env
+        hubs = []
+        if env.get('HF_HUB_CACHE'):
+            hubs.append(Path(env['HF_HUB_CACHE']))
+        try:
+            for parent in Path(model_path).resolve().parents:
+                if parent.name == 'models--' + PACK_REPO.replace('/', '--'):
+                    hubs.append(parent.parent)
+                    break
+        except OSError:
+            pass
+        return hubs
+
+
+    def resolve_source(model_path, env=None):
+        """The pinned Edge0-145B-q3k snapshot folder: MODEL_PATH when it is that snapshot, else the pinned snapshot in the shared cache."""
+        source = Path(model_path)
+        if source.is_file():
+            source = source.parent
+        rel = Path('models--' + PACK_REPO.replace('/', '--')) / 'snapshots' / PACK_REVISION
+        if source.name == PACK_REVISION and source.parent.parent.name == 'models--' + PACK_REPO.replace('/', '--'):
+            return source
+        for hub in hub_candidates(model_path, env):
+            cand = hub / rel
+            if cand.is_dir():
+                return cand
+        return source
+
+
+    def verify_snapshot(source):
+        source = Path(source)
+        if not source.is_dir():
+            raise ValueError(f'Edge0 pack snapshot directory does not exist: {source}')
+        missing = [n for n in REQUIRED_FILES if not (source / n).is_file()]
+        missing += [d + '/' for d in REQUIRED_DIRS if not (source / d).is_dir()]
+        if missing:
+            raise ValueError(f'Incomplete Edge0-145B-q3k snapshot in {source}; missing: {missing}')
+        cfg = json.loads((source / 'model.json').read_text(encoding='utf-8'))
+        if cfg.get('model_name') != PACK_MODEL_NAME:
+            raise ValueError(f"model.json model_name is {cfg.get('model_name')!r}, expected {PACK_MODEL_NAME!r}")
+        return source
+
+
+    def link_pack(source, pack_dir):
+        """Symlink every pack entry of the snapshot into pack_dir; prune stale links of a previous revision."""
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        keep = set()
+        for entry in sorted(source.iterdir()):
+            name = entry.name
+            if name in SKIP_NAMES or name.endswith('.md'):
+                continue
+            link = pack_dir / name
+            target = entry.resolve()
+            if link.is_symlink() and link.resolve() == target:
+                keep.add(name)
+                continue
+            if link.is_symlink() or link.is_file():
+                link.unlink(missing_ok=True)
+            elif link.is_dir():
+                continue
+            link.symlink_to(target, target_is_directory=entry.is_dir())
+            keep.add(name)
+        for existing in list(pack_dir.iterdir()):
+            if existing.name not in keep and existing.is_symlink():
+                existing.unlink(missing_ok=True)
+        return pack_dir
+
+
+    def parse_engine_args(raw):
+        """Split ENGINE_ARGS into flag/value pairs (shlex-like, no quotes)."""
+        import shlex
+        return shlex.split(raw or '')
+
+
+    def apply_overrides(args, tokens):
+        """Replace the pack model.json's value for a flag ENGINE_ARGS names; append when the flag is new."""
+        args = list(args)
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            flag, eq, inline = tok.partition('=')
+            if flag in VALUE_FLAGS:
+                if not eq:
+                    if i + 1 >= len(tokens):
+                        raise ValueError(f'{flag} in ENGINE_ARGS requires a value')
+                    val = tokens[i + 1]
+                    i += 1
+                else:
+                    val = inline
+                if flag in ('--ctx', '--context'):
+                    flag = '--max-context'
+                if flag in args:
+                    args[args.index(flag) + 1] = val
+                else:
+                    args.extend([flag, val])
+            elif flag in BOOL_FLAGS:
+                if flag not in args:
+                    args.append(flag)
+                if eq and inline.lower() in ('off', 'false', '0') and flag in args:
+                    args.remove(flag)
+            else:
+                args.append(tok)
+            i += 1
+        return args
+
+
+    def main():
+        env = dict(os.environ)
+        model_path = env.get('MODEL_PATH', '').strip()
+        if not model_path:
+            raise SystemExit('[edge0] MODEL_PATH is empty: llm-init did not finish the download')
+        root = resolve_strata_root(env)
+        engine = find_engine(root, env)
+        source = verify_snapshot(resolve_source(model_path, env))
+        data_base = Path(env.get('STRATA_DATA', '/data'))
+        data_base.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha256(PACK_REVISION.encode('utf-8')).hexdigest()[:12]
+        data = data_base / key
+        pack_dir = link_pack(source, data / 'packs' / PACK_NAME)
+
+        pack_cfg = json.loads((pack_dir / 'model.json').read_text(encoding='utf-8'))
+        args = list(pack_cfg.get('args') or [])
+        # the pack ships --pool-workers 24, which the engine itself flags as too many for a 24-thread
+        # cgroup ("Recommended: --pool-workers 15 (or leave it out: the engine picks that by itself)").
+        # Drop it; ENGINE_ARGS can still pin one.
+        if '--pool-workers' in args and '--pool-workers' not in (env.get('ENGINE_ARGS') or ''):
+            i = args.index('--pool-workers')
+            del args[i:i + 2]
+        args = apply_overrides(args, parse_engine_args(env.get('ENGINE_ARGS', '')))
+
+        # Keep the pack model.json's relative env values as written (./labels.bin, ./experts.bin, ...):
+        # the engine is started with cwd=pack_dir, and the snapshot's symlinks live there. Resolving
+        # them would turn a pack path into a blobs/ path the engine then misplaces.
+        pack_env = {str(k): str(v) for k, v in (pack_cfg.get('env') or {}).items()}
+
+        port = env.get('STRATA_PORT', '8080').strip() or '8080'
+        public = env.get('MODEL_NAME', '').strip() or PACK_MODEL_NAME
+        cfg = {
+            'exe': str(engine),
+            'args': args,
+            'cwd': str(pack_dir),
+            'tokenizer': str(pack_dir / 'tokenizer'),
+            'model_name': PACK_MODEL_NAME,
+            'aliases': [public] if public != PACK_MODEL_NAME else [],
+            'arch': str(pack_cfg.get('architecture') or 'qwen4exp'),
+            'port': int(port),
+            'parallel': 1,
+            'lib_dirs': [str(engine.parent)],
+            'log': str(data / 'engine.log'),
+            'open_browser': False,
+            'allowed_hosts': ['*'],
+            'env': pack_env,
+        }
+        target = data / 'server.json'
+        tmp = target.with_suffix('.tmp')
+        tmp.write_text(json.dumps(cfg, indent=2), encoding='utf-8')
+        tmp.replace(target)
+        print(f'[edge0] pack: {pack_dir} -> {source}', flush=True)
+        print(f'[edge0] engine: {engine} (Edge0-145B Q3_K, context from args)', flush=True)
+        print(f'[edge0] args: {" ".join(args)}', flush=True)
+        os.chdir(root)
+        os.execv(sys.executable, [
+            sys.executable, str(root / 'serve' / 'server.py'),
+            '--engine', 'strata', '--config', str(target),
+            '--host', '0.0.0.0', '--port', port,
+        ])
+
+
+    if __name__ == '__main__':
+        main()
+  strata-healthcheck.sh: |
+    #!/bin/sh
+    set -eu
+    for cand in \
+        "${STRATA_PYTHON:-}" \
+        /opt/strata/.venv/bin/python \
+        /opt/strata/.venv/bin/python3 \
+        /opt/strata/terminal/python/bin/python3 \
+        /opt/strata/python/bin/python3 \
+        "$(command -v python3 2>/dev/null || true)"; do
+        if [ -n "$cand" ] && [ -f "$cand" ]; then
+            exec "$cand" /llm-init/wrappers/strata-healthcheck.py
+        fi
+    done
+    exit 1
+  strata-healthcheck.py: |
+    #!/usr/bin/env python3
+    import json
+    import os
+    import sys
+    import urllib.request
+
+    def healthy(state):
+        return isinstance(state, dict) and state.get('status') == 'ok' and state.get('loaded') is True
+
+    def main():
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            with opener.open('http://127.0.0.1:' + os.environ.get('STRATA_PORT', '8080') + '/health', timeout=3) as response:
+                return 0 if healthy(json.load(response)) else 1
+        except (OSError, ValueError):
+            return 1
+
+    if __name__ == '__main__':
+        sys.exit(main())
