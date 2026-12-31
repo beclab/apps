@@ -1370,10 +1370,10 @@ def publish(status, **details):
 
 
 def update_attachment_hints():
-    # Also revisit verified imports that only received the v1 web attachment fix.
+    # Also revisit verified imports that already received user prompt hints.
     # Only patch the active import, once. A crash before the marker is safe
     # because the SQLite transaction only matches legacy absolute paths.
-    marker = live / ".attachment-hints-v2"
+    marker = live / ".attachment-hints-v3"
     if marker.exists():
         return
     try:
