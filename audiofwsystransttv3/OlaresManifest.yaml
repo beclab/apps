@@ -7,7 +7,7 @@ metadata:
   description: A speech recognition model for multilingual audio transcription
   appid: audiofwsystransttv3
   title: Faster-Whisper Large V3
-  version: '1.0.13'
+  version: '1.0.22'
   categories:
     - AI
     - models
@@ -37,6 +37,11 @@ workloadReplicas:
   audiofwsystransttv3: 1
   llminit: 1
 spec:
+  runAsUser: true
+  upgradeDescription: |
+    Requires Olares 1.12.7 or later. App containers now run as a non-root user. Intel GPU access uses Olares device allocation with render group 993/994. No manual /sys/class/drm mount is needed. The first Intel startup rebuilds the conversion cache in private app storage and may take several minutes. Allow at least 13 GB of additional disk space. Original model files and the old cache are retained.
+
+    v1.0.19: Store runtime state in Common for cross-node operation. Prefer existing Common configuration; otherwise migrate local legacy Cache or initialize in Common. Retry shared helper reads during engine startup.
   onlyAdmin: true
   versionName: 'Systran/faster-whisper-large-v3'
   fullDescription: |
@@ -85,6 +90,24 @@ spec:
       limitedDisk: 50Gi
       limitedMemory: "10Gi"
       requiredMemory: "6400Mi"
+    # Intel iGPU: engine 16Gi + llm-init 4Gi. CT2→HF dump of large-v3 float32 + unfuse + save_file OOMKilled at 10Gi.
+    - mode: intel
+      limitedCpu: "5"
+      requiredCpu: "700m"
+      requiredDisk: 50Mi
+      limitedDisk: 50Gi
+      limitedMemory: "20Gi"
+      requiredMemory: "2304Mi"
+    # Intel Arc: dump still needs engine 16Gi + llm-init 4Gi. Pod mounts /dev/dri and asks xe.
+    - mode: intel-gpu
+      limitedCpu: "5"
+      requiredCpu: "700m"
+      requiredDisk: 50Mi
+      limitedDisk: 50Gi
+      limitedMemory: "20Gi"
+      requiredMemory: "2304Mi"
+      requiredGPUMemory: "6Gi"
+      limitedGPUMemory: "6Gi"
 
   supportArch:
     - amd64
@@ -165,11 +188,12 @@ envs:
     applyOnChange: false
     default: "4"
   - envName: MEMORY_LIMIT
-    required: true
+    required: false
     type: string
     editable: false
     applyOnChange: false
-    default: "10Gi"
+    # No default: nvidia/gb10 → 10Gi; intel/intel-gpu → 16Gi (CT2→HF dump of large-v3 OOM at 10Gi).
+    description: "Engine memory limit. Left empty, nvidia and nvidia-gb10 use 10Gi; intel and intel-gpu use 16Gi. Filling this REPLACES that choice for every mode."
   - envName: LOG_LEVEL
     required: false
     type: string
@@ -190,6 +214,7 @@ envs:
     type: string
     editable: true
     applyOnChange: true
+    description: "Engine image override. Left empty, nvidia and nvidia-gb10 use docker.io/beclab/audio-fasterwhisper:v1.1.24; intel and intel-gpu use docker.io/beclab/audio-whisper-ov:v1.1.24. Filling this REPLACES that choice for every mode."
   - envName: ENGINE_ARGS
     required: false
     type: string
@@ -197,8 +222,9 @@ envs:
     applyOnChange: true
     # No default: the built-in depends on whether the deployment was given a card.
     description: "Engine-native flags (llm-init ENGINE_ARGS), e.g. --compute-type int8 --beam-size 5.
-      Given no GPU and left empty, the chart adds --device cpu; anything here REPLACES that whole
-      list. Dropping it is harmless — --device defaults to auto, which resolves to CPU anyway."
+      Filling this REPLACES the whole list. Given no GPU on nvidia/nvidia-gb10 and left empty,
+      the chart adds --device cpu. intel and intel-gpu never get that — the engine fills
+      --device GPU and refuses CPU."
   - envName: HF_ENDPOINT
     required: false
     applyOnChange: true

@@ -1,8 +1,8 @@
-{{- /* faster-whisper engine: one baked image serves stt off a CTranslate2 load; this only sizes the GPU. */ -}}
+{{- /* Systran Faster-Whisper STT: NVIDIA uses the CT2 snapshot as-is; Intel converts
+       that same snapshot on disk (no second Hub pull) and runs WhisperPipeline. */ -}}
 {{- $oe := .Values.olaresEnv | default dict -}}
 {{- $modelName := $oe.MODEL_NAME | default "" -}}
 {{- $modelSource := $oe.MODEL_SOURCE | default "" -}}
-{{- /* MODEL_SUPPORTS: bare capability names; llm-init and the engine both take supports_* keys. */ -}}
 {{- $supportsKeys := list -}}
 {{- range $tok := splitList "," ($oe.MODEL_SUPPORTS | default "stt") -}}
 {{- $tok = trim $tok -}}
@@ -11,13 +11,10 @@
 {{- end -}}
 {{- end -}}
 {{- $supportsRaw := join "," $supportsKeys -}}
-{{- $engineImage := $oe.ENGINE_IMAGE | default "docker.io/beclab/audio-fasterwhisper:v1.1.3" -}}
 {{- $enginePort := int ($oe.ENGINE_PORT | default "8000") -}}
 {{- $cpuRequest := trim ($oe.CPU_REQUEST | default "500m") -}}
 {{- $memRequest := trim ($oe.MEMORY_REQUEST | default "2Gi") -}}
 {{- $cpuLimit := trim ($oe.CPU_LIMIT | default "4") -}}
-{{- $memLimit := trim ($oe.MEMORY_LIMIT | default "10Gi") -}}
-{{- /* GPU is OPTIONAL (REQUIRED_GPU_MEMORY = "" or "0" => CPU-only, int8). */ -}}
 {{- $gpuRaw := trim ($oe.REQUIRED_GPU_MEMORY | default "6Gi") -}}
 {{- $wantGpu := and (ne $gpuRaw "") (ne $gpuRaw "0") -}}
 {{- $gpuMiB := "" -}}
@@ -25,18 +22,27 @@
 {{- if not $gpuType -}}
 {{- if .Values.GPU -}}{{- $gpuType = .Values.GPU.Type | default "nvidia" -}}{{- else -}}{{- $gpuType = "nvidia" -}}{{- end -}}
 {{- end -}}
-{{- $unifiedMem := and $wantGpu (eq $gpuType "nvidia-gb10") -}}
+{{- $isIntel := or (eq $gpuType "intel") (eq $gpuType "intel-gpu") -}}
+{{- $logLevel := $oe.LOG_LEVEL | default "info" -}}
+{{- /* Uvicorn expects "warning" for the manifest's "warn" option. */ -}}
+{{- if and (not $isIntel) (eq $logLevel "warn") -}}
+{{- $logLevel = "warning" -}}
+{{- end -}}
+{{- $unifiedMem := and $wantGpu (or (eq $gpuType "nvidia-gb10") (eq $gpuType "intel")) -}}
+{{- $engineImage := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-whisper-ov:v1.1.24" "docker.io/beclab/audio-fasterwhisper:v1.1.24" $isIntel) -}}
+{{- $memLimit := trim ($oe.MEMORY_LIMIT | default "") -}}
+{{- if eq $memLimit "" -}}
+{{- $memLimit = ternary "16Gi" "10Gi" $isIntel -}}
+{{- end -}}
 {{- if $wantGpu -}}
 {{- $gpuMiB = include "llmbase.gpuMiB" $gpuRaw -}}
-{{- if $unifiedMem -}}
+{{- if and $unifiedMem (eq $gpuType "nvidia-gb10") -}}
 {{- $memRequest = printf "%sMi" $gpuMiB -}}
 {{- $memLimit = printf "%sMi" $gpuMiB -}}
 {{- end -}}
 {{- end -}}
-{{- /* Engine-native flags in llm-init's one channel; the engine sizes its own batch from the quota. */ -}}
 {{- $engineArgs := trim ($oe.ENGINE_ARGS | default "") -}}
-{{- if and (eq $engineArgs "") (not $wantGpu) -}}
-{{- /* CPU-only clone: "auto" already falls back, but saying so keeps the log unambiguous. */ -}}
+{{- if and (eq $engineArgs "") (not $wantGpu) (not $isIntel) -}}
 {{- $engineArgs = "--device cpu" -}}
 {{- end -}}
 {{- $modelSan := regexReplaceAll "[^a-z0-9]+" (lower $modelName) "-" | trimAll "-" -}}
@@ -54,7 +60,7 @@ metadata:
   annotations:
     audio.bytetrade.io/model: "{{ $modelName }}"
     audio.bytetrade.io/supports: "{{ $supportsRaw }}"
-{{- if $wantGpu }}
+{{- if or $isIntel $wantGpu }}
     applications.app.bytetrade.io/gpu-inject: "{{ $cname }}"
 {{- end }}
 spec:
@@ -71,6 +77,10 @@ spec:
         io.kompose.service: audio-engine
     spec:
       restartPolicy: Always
+{{- if $isIntel }}
+      securityContext:
+        supplementalGroups: [993, 994]
+{{- end }}
       volumes:
         - name: hf-cache
           hostPath:
@@ -82,18 +92,41 @@ spec:
             type: DirectoryOrCreate
         - name: run-state
           hostPath:
-            path: "{{ printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name }}"
+            path: "{{ printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name }}"
             type: DirectoryOrCreate
         - name: wrappers
           configMap:
             name: audio-wrappers
             defaultMode: 0555
+{{- if $isIntel }}
+        - name: openvino-cache
+          hostPath:
+            path: "{{ .Values.userspace.appCache }}/openvino_cache_whisper"
+            type: DirectoryOrCreate
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+{{- end }}
       containers:
         - name: {{ $cname }}
           image: "{{ $engineImage }}"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/fasterwhisper.sh"]
           env:
+            - name: LOGNAME
+              value: audio
+            - name: HOME
+              value: /tmp
+            - name: XDG_CACHE_HOME
+              value: /tmp/.cache
             - name: ENGINE_KIND
               value: audio
             - name: MODEL_NAME
@@ -105,9 +138,11 @@ spec:
             - name: ENGINE_PORT
               value: "{{ $enginePort }}"
             - name: LOG_LEVEL
-              value: "{{ $oe.LOG_LEVEL | default "info" }}"
+              value: "{{ $logLevel }}"
             - name: WRAPPER_COMMON
               value: /run/llm-init/wrappers/common.sh
+            - name: OLARES_GPU_MODE
+              value: "{{ $gpuType }}"
 {{- if $engineArgs }}
             - name: ENGINE_ARGS
               value: "{{ $engineArgs }}"
@@ -143,7 +178,6 @@ spec:
           ports:
             - name: http
               containerPort: {{ $enginePort }}
-          # No readinessProbe (like llamacpp): Ready at start so the app runs while the model downloads; llm-init gates /v1/*.
           volumeMounts:
             - name: hf-cache
               mountPath: /cache/hf/hub
@@ -155,17 +189,23 @@ spec:
             - name: wrappers
               mountPath: /wrappers
               readOnly: true
+{{- if $isIntel }}
+            - name: openvino-cache
+              mountPath: /cache/hf/openvino_cache_whisper
+            - name: dshm
+              mountPath: /dev/shm
+{{- end }}
           resources:
             requests:
               cpu: "{{ $cpuRequest }}"
               memory: "{{ $memRequest }}"
-{{- if and $wantGpu (not $unifiedMem) }}
+{{- if and $wantGpu (not $unifiedMem) (not $isIntel) }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
             limits:
               cpu: "{{ $cpuLimit }}"
               memory: "{{ $memLimit }}"
-{{- if and $wantGpu (not $unifiedMem) }}
+{{- if and $wantGpu (not $unifiedMem) (not $isIntel) }}
               nvidia.com/gpumem: {{ $gpuMiB }}
 {{- end }}
 ---

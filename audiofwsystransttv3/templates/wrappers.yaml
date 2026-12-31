@@ -9,6 +9,38 @@ metadata:
   labels:
     io.kompose.service: audio-engine
 data:
+  private-cache.py: |
+    from pathlib import Path
+    import os, shutil, tempfile
+    hub = Path(os.environ['HF_HUB_CACHE'])
+    repo = 'models--Systran--faster-whisper-large-v3'
+    source = hub / repo
+    revision = (source / 'refs/main').read_text().strip()
+    if not revision.isalnum():
+        raise ValueError('Invalid model revision')
+    snapshot = source / 'snapshots' / revision
+    # Rebuild generated files privately. Legacy conversion weights can be
+    # root-only (0600), even if the OpenVINO completion stamp is readable.
+    if (snapshot / 'model.bin').is_file():
+        hub = Path('/tmp/whisper-uid1000') / revision
+        hub.mkdir(parents=True, exist_ok=True)
+        if not (hub / repo).exists():
+            with tempfile.TemporaryDirectory(dir=hub) as folder:
+                stage = Path(folder) / repo
+                (stage / 'refs').mkdir(parents=True)
+                (stage / 'refs/main').write_text(revision)
+                dest = stage / 'snapshots' / revision
+                dest.mkdir(parents=True)
+                for item in snapshot.iterdir():
+                    if item.name in ('hf-from-ct2', 'openvino') or not item.is_file():
+                        continue
+                    target = dest / item.name
+                    if item.name == 'model.bin':
+                        target.symlink_to(item)
+                    else:
+                        shutil.copyfile(item, target)
+                stage.rename(hub / repo)
+    print(hub)
   fasterwhisper.sh: |
     #!/bin/sh
     set -eu
@@ -18,20 +50,35 @@ data:
     # arrive late - the two containers are separate Deployments with no ordering
     # between them - so waiting here is the normal path.
     WRAPPER_COMMON=${WRAPPER_COMMON:-"$(dirname "$0")/common.sh"}
+    # Shared storage can briefly report a file that cannot yet be opened.
+    _common_copy=$(mktemp "${TMPDIR:-/tmp}/llm-common.XXXXXX")
     _wc=0
-    while [ ! -f "$WRAPPER_COMMON" ] && [ "$_wc" -lt "${WRAPPER_COMMON_WAIT:-3600}" ]; do
+    while ! cp "$WRAPPER_COMMON" "$_common_copy" 2>/dev/null; do
+        if [ "$_wc" -ge "${WRAPPER_COMMON_WAIT:-3600}" ]; then
+            rm -f "$_common_copy"
+            printf '[wrapper] %s could not be read\n' "$WRAPPER_COMMON" >&2
+            exit 1
+        fi
         printf '[wrapper] waiting for %s (elapsed=%ss)\n' "$WRAPPER_COMMON" "$_wc"
         sleep 5
         _wc=$((_wc + 5))
     done
-    [ -f "$WRAPPER_COMMON" ] || { printf '[wrapper] %s never appeared\n' "$WRAPPER_COMMON" >&2; exit 1; }
-    unset _wc
-    . "$WRAPPER_COMMON"
+    . "$_common_copy"
+    rm -f "$_common_copy"
+    unset _wc _common_copy
 
     wait_for_sentinel
 
     export HF_HUB_OFFLINE=1
     export PYTHONUNBUFFERED=1
+
+    # Convert CT2 weights in a private directory without modifying shared files.
+    case "$OLARES_GPU_MODE" in
+      intel|intel-gpu)
+        HF_HUB_CACHE=$(audio-python /wrappers/private-cache.py)
+        export HF_HUB_CACHE HUGGINGFACE_HUB_CACHE="$HF_HUB_CACHE"
+        ;;
+    esac
 
     run_audio() {
         log "starting engine offline (audio-python -m wrapper.app)"
