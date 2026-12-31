@@ -435,6 +435,21 @@ spec:
                       "tools": {"alsoAllow": ["web_search", "web_fetch", "memory_search", "memory_get"]}
                   }
                   changed = True
+          # Only register on imports with legacy read calls. Respect plugin restrictions.
+          index = path.parent / ".attachment-reads-v1.json"
+          if (index.is_file() and not index.is_symlink() and (path.parent / ".verified").is_file()
+                  and cfg.get("agents", {}).get("defaults", {}).get("sandbox", {}).get("backend") == "ssh"):
+              plugin = "olares-attachment-read"
+              plugins = cfg.setdefault("plugins", {})
+              location = "/opt/olares/attachment-read"
+              if (plugins.get("enabled", True) and plugin not in plugins.get("deny", [])
+                      and (not plugins.get("allow") or plugin in plugins["allow"])
+                      and plugin not in plugins.get("entries", {})
+                      and location not in plugins.get("load", {}).get("paths", [])):
+                  paths = plugins.setdefault("load", {}).setdefault("paths", [])
+                  paths.append(location)
+                  plugins.setdefault("entries", {})[plugin] = {"enabled": True}
+                  changed = True
           skill_dirs = cfg.setdefault("skills", {}).setdefault("load", {}).setdefault("extraDirs", [])
           if "/remote/skills" not in skill_dirs:
               skill_dirs.append("/remote/skills")
@@ -461,6 +476,9 @@ spec:
         - {name: transfer, mountPath: /check/transfer.py, subPath: transfer.py, readOnly: true}
         - {name: transfer, mountPath: /check/workspace.py, subPath: workspace.py, readOnly: true}
         - {name: transfer, mountPath: /check/validate.py, subPath: validate.py, readOnly: true}
+        - {name: transfer, mountPath: /opt/olares/attachment-read/index.mjs, subPath: attachment-read.mjs, readOnly: true}
+        - {name: transfer, mountPath: /opt/olares/attachment-read/openclaw.plugin.json, subPath: attachment-read.json, readOnly: true}
+        - {name: transfer, mountPath: /check/attachment-read.mjs, subPath: attachment-read.mjs, readOnly: true}
         - {name: transfer, mountPath: /check/attachments.mjs, subPath: attachments.mjs, readOnly: true}
         - {name: migration, mountPath: /migration, readOnly: true}
         - {name: boot, mountPath: /boot/seed, subPath: seed, readOnly: true}
@@ -534,6 +552,8 @@ spec:
         - {name: state, mountPath: /home/node/.openclaw}
         - {name: transient, mountPath: /tmp, subPath: private}
         - {name: migration, mountPath: /native, readOnly: true}
+        - {name: transfer, mountPath: /opt/olares/attachment-read/index.mjs, subPath: attachment-read.mjs, readOnly: true}
+        - {name: transfer, mountPath: /opt/olares/attachment-read/openclaw.plugin.json, subPath: attachment-read.json, readOnly: true}
         - {name: transfer, mountPath: /opt/olares/transfer.py, subPath: transfer.py, readOnly: true}
         - {name: remote, mountPath: /remote, readOnly: true}
         - {name: remote, mountPath: /usr/local/bin/olares-cli, subPath: olares-cli, readOnly: true}
@@ -667,6 +687,10 @@ data:
     Use the same verified script in a signed-in interactive terminal. Run python3 migrate.py openclaw migrate or python3 migrate.py openclaw rollback. Review the pair and type the exact action and target ID shown. Enter cancels. Never pipe confirmation or use --confirm.
   migrate.py: |
 {{ .Files.Get "migration/migrate.py" | trimSuffix "\n" | indent 4 }}
+  attachment-read.mjs: |
+{{ .Files.Get "migration/attachment-read.mjs" | indent 4 }}
+  attachment-read.json: |
+    {"id":"olares-attachment-read","activation":{"onStartup":true},"configSchema":{"type":"object","additionalProperties":false,"properties":{}}}
   attachments.mjs: |
 {{ .Files.Get "migration/attachments.mjs" | indent 4 }}
   workspace.py: |

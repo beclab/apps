@@ -1,18 +1,10 @@
 // Run offline in the imported profile, before the Gateway opens its store.
-import { lstatSync, realpathSync, readdirSync, readFileSync } from 'node:fs';
+import { lstatSync, realpathSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { filename, readKey, regular } from './attachment-read.mjs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
-
-function regular(path) {
-  try {
-    const stat = lstatSync(path, { throwIfNoEntry: false });
-    return stat?.isFile() && stat.nlink === 1 && realpathSync(path) === resolve(path);
-  } catch (err) {
-    if (['ENOENT', 'ENOTDIR', 'ENAMETOOLONG', 'ELOOP'].includes(err.code)) return false;
-    throw err;
-  }
-}
 
 // Use the persistent attachment copy instead of a temporary staging name.
 // Match the collision handling in prepare_workspace().
@@ -83,6 +75,20 @@ function corrected(message) {
   if (mapped !== text) return mapped;
 }
 
+// Assistant tool arguments have no model prompt projection. Keep the event
+// verbatim and index exact session/file pairs for the native read hook.
+const keys = new Set();
+function remember(session, message) {
+  if (!session || !Array.isArray(message.content)) return;
+  for (const block of message.content) {
+    if (block?.type !== 'toolCall' || block.name !== 'read') continue;
+    const name = filename(block.arguments);
+    if (name && names.has(name) && regular('media/inbound/' + name) && regular(root + '/' + name)) {
+      keys.add(readKey(session, name));
+    }
+  }
+}
+
 const maxEventBytes = 4 * 1024 * 1024;
 const store = 'agents/main/agent/openclaw-agent.sqlite';
 if (!regular(store)) throw new Error('Missing or unsafe imported store');
@@ -90,7 +96,7 @@ const db = new DatabaseSync(store);
 try {
   db.exec('PRAGMA trusted_schema=OFF; BEGIN IMMEDIATE');
   const rows = db.prepare(
-    "SELECT session_id, seq, event_json, event_zstd FROM transcript_events WHERE message_role='user' " +
+    "SELECT session_id, seq, event_json, event_zstd FROM transcript_events WHERE message_role IN ('user','assistant') " +
     "AND (instr(event_json, '/home/node/.openclaw/workspace/media/inbound/') OR " +
     "instr(event_json, '/home/node/.openclaw/media/inbound/') OR event_zstd IS NOT NULL)");
   const patch = db.prepare("SELECT json_set(?, '$.message.__openclaw.modelPromptProjection.version', 1, '$.message.__openclaw.modelPromptProjection.text', ?) AS body");
@@ -98,7 +104,12 @@ try {
   let count = 0, oversized = 0;
   for (const row of rows.iterate()) {
     const raw = row.event_json ?? zstdDecompressSync(row.event_zstd, { maxOutputLength: maxEventBytes }).toString();
-    const text = corrected(JSON.parse(raw).message);
+    const { message } = JSON.parse(raw);
+    if (message?.role === 'assistant') {
+      remember(row.session_id, message);
+      continue;
+    }
+    const text = corrected(message);
     if (text === undefined) continue;
     const { body } = patch.get(raw, text);
     const bytes = Buffer.byteLength(body);
@@ -111,6 +122,11 @@ try {
     count++;
   }
   db.exec('COMMIT');
+  if (keys.size) {
+    const tmp = '.attachment-reads-' + randomUUID();
+    writeFileSync(tmp, JSON.stringify({ id, folder, keys: [...keys] }), { flag: 'wx', mode: 0o600, flush: true });
+    renameSync(tmp, '.attachment-reads-v1.json');
+  }
   if (oversized) console.warn('Skipped oversized attachment hints:', oversized);
   console.log('Updated migrated attachment hints:', count);
 } finally {
