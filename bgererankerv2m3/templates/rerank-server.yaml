@@ -51,7 +51,6 @@
 {{- $memLimit = "12Gi" -}}
 {{- end -}}
 {{- end -}}
-{{- $needDri := $isIntelMode -}}
 {{- $runStateHostPath := printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name -}}
 ---
 apiVersion: apps/v1
@@ -61,7 +60,7 @@ metadata:
   namespace: '{{ .Release.Namespace }}'
   labels:
     io.kompose.service: rerank-server
-  {{- if or $isNvidia $isIntelDgpu }}
+  {{- if or $isNvidia $isIntelMode }}
   annotations:
     applications.app.bytetrade.io/gpu-inject: "rerank-server"
   {{- end }}
@@ -84,6 +83,10 @@ spec:
         gpu.bytetrade.io/limited-gpu-memory: "6144Mi"
 {{- end }}
     spec:
+{{- if $isIntelMode }}
+      securityContext:
+        supplementalGroups: [993, 994]
+{{- end }}
       restartPolicy: Always
       volumes:
         - name: hf-cache
@@ -98,19 +101,16 @@ spec:
           configMap:
             name: rerank-server-wrappers
             defaultMode: 0555
-{{- if $needDri }}
-        - name: dri
-          hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
-{{- end }}
       containers:
         - name: rerank-server
           image: "{{ $rerankImage }}"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/llm-init/wrappers/rerank.sh"]
           env:
@@ -183,16 +183,6 @@ spec:
             - name: wrappers
               mountPath: /llm-init/wrappers
               readOnly: true
-{{- if $needDri }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
-{{- end }}
-{{- if $needDri }}
-          securityContext:
-            privileged: true
-{{- end }}
           resources:
             requests:
               cpu: "{{ $cpuRequest }}"
