@@ -25,7 +25,7 @@
 {{- $isIntel := or (eq $gpuType "intel") (eq $gpuType "intel-gpu") -}}
 {{- /* gb10 only: intel iGPU keeps MEMORY_LIMIT (not REQUIRED_GPU_MEMORY) so CUDA GPU tags stay 4Gi. */ -}}
 {{- $unifiedMem := and $wantGpu (eq $gpuType "nvidia-gb10") -}}
-{{- $engineImage := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-qwen-ov:v1.1.29" "docker.io/beclab/audio-qwen:v1.1.28" $isIntel) -}}
+{{- $engineImage := $oe.ENGINE_IMAGE | default (ternary "docker.io/beclab/audio-qwen-ov:v1.1.29" "docker.io/beclab/audio-qwen:v1.1.46" $isIntel) -}}
 {{- if $wantGpu -}}
 {{- $gpuMiB = include "llmbase.gpuMiB" $gpuRaw -}}
 {{- if $unifiedMem -}}
@@ -84,6 +84,10 @@ spec:
         io.kompose.service: audio-engine
     spec:
       restartPolicy: Always
+{{- if $isIntel }}
+      securityContext:
+        supplementalGroups: [993, 994]
+{{- end }}
       volumes:
         - name: hf-cache
           hostPath:
@@ -95,21 +99,17 @@ spec:
             type: DirectoryOrCreate
         - name: run-state
           hostPath:
-            path: "{{ printf "%s/llm-init-run/%s" .Values.userspace.appCache .Release.Name }}"
+            path: "{{ printf "%s/llm-init-run/%s" .Values.userspace.appCommon .Release.Name }}"
             type: DirectoryOrCreate
         - name: wrappers
           configMap:
             name: audio-wrappers
             defaultMode: 0555
 {{- if $isIntel }}
-        - name: dri
+        - name: openvino-cache
           hostPath:
-            path: /dev/dri
-            type: Directory
-        - name: drm
-          hostPath:
-            path: /sys/class/drm
-            type: Directory
+            path: "{{ .Values.userspace.appCache }}/openvino_cache_align"
+            type: DirectoryOrCreate
         - name: dshm
           emptyDir:
             medium: Memory
@@ -118,9 +118,22 @@ spec:
       containers:
         - name: {{ $cname }}
           image: "{{ $engineImage }}"
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "/wrappers/qwen.sh"]
           env:
+            - name: LOGNAME
+              value: audio
+            - name: HOME
+              value: /tmp
+            - name: XDG_CACHE_HOME
+              value: /tmp/.cache
             - name: ENGINE_KIND
               value: audio
             - name: MODEL_NAME
@@ -184,10 +197,8 @@ spec:
               mountPath: /wrappers
               readOnly: true
 {{- if $isIntel }}
-            - name: dri
-              mountPath: /dev/dri
-            - name: drm
-              mountPath: /sys/class/drm
+            - name: openvino-cache
+              mountPath: /cache/hf/openvino_cache_align
             - name: dshm
               mountPath: /dev/shm
 {{- end }}
