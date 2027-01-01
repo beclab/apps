@@ -7,7 +7,7 @@ metadata:
   description: "Edge0-145B Q3_K: a 145B latent sparse MoE (10.12B active per token) on one 24 GiB GPU, through the Edge0 Strata-based engine (edge0-strata)"
   appid: strataedge0145bq3k
   title: Edge0-145B Q3_K (Strata)
-  version: 0.1.2
+  version: 0.1.3
   categories:
   - AI
   - models
@@ -45,22 +45,21 @@ spec:
   onlyAdmin: true
   versionName: Edge0-145B Q3_K
   upgradeDescription: |
-    0.1.2 raises the default context window from 131072 to 262144, the model's native 256K as declared in the
-    pack's own `model.json`.
+    0.1.3 change: the ENGINE_ARGS default is now `--context 262144` instead of `--max-context 262144`.
+    Same number, different flag name.
 
-    Why this is necessary: Router's catalog row for a local model is populated from the model card, and the card
-    does not currently carry a numeric context size, so a client reading it falls back to a fixed 262144. With
-    the default at 131072 that fallback was wrong by a factor of two, and the client's compaction threshold
-    landed above the real window, so long conversations ran past the model's limit without compacting. Matching
-    the default to the model's declared context makes the fallback correct.
+    Why the flag name matters: Router's catalog row for a local model is populated from the model card, and
+    llm-init derives `context_size` for that card from the engine arguments. It reads `--context` (and `--ctx`),
+    not `--max-context`. A 0.1.2 install therefore published a card with no `context_size`, the catalog row
+    stayed empty, and a client reading it fell back to a fixed 262144. Setting the default to `--context 262144`
+    makes the derivation fire, so the card and the catalog carry the model's real 256K window.
 
-    Cost on the GPU: none. Resident KV is bounded by `--kv-resident 32768` regardless of `--max-context`, so VRAM
-    use is unchanged. Pinned host RAM rises from about 1.5 GiB to about 3.1 GiB and the expert cache gives up
-    about 150 slots. Measured on an RTX 5090 Laptop 24 GB.
+    The engine is unchanged: the wrapper maps `--context` to `--max-context`, so the runtime stays at 262144 and
+    the VRAM/RAM cost is the same as 0.1.2.
 
-    Existing installs keep the engine arguments already saved in their model card, which takes precedence over
-    this default. To apply 262144 to an existing install, set `--max-context 262144` in the app's `ENGINE_ARGS`
-    and restart the app.
+    Existing installs: the model card already on disk takes precedence over this chart default. On a 0.1.2
+    install whose card has no `context_size`, set `--context 262144` in the app's `ENGINE_ARGS` and restart, or
+    delete the card at /run/llm-init/model-spec.json and restart so it is re-seeded from this default.
   fullDescription: |
     Edge0-145B is a 145B-parameter latent sparse Mixture-of-Experts model: 48 layers, 512 experts per layer, 10 routed
     plus 1 shared expert per token (10.12B active per token), latent width 1792, 256K context, trained natively at
@@ -80,7 +79,7 @@ spec:
 
     - Stop other GPU model apps (one model at a time: Swift IQ3_S Basalt holds ~57 GiB RAM and the whole card).
     - Set `STRATA_REQUIRED_GPU_MEMORY` (23Gi default) and `STRATA_MEMORY_LIMIT` (48Gi default) for your node.
-    - `ENGINE_ARGS` can override `--vram-reserve-mib`, `--max-context`, `--expert-cache`, `--resident-budget-gib`.
+    - `ENGINE_ARGS` can override `--vram-reserve-mib`, `--context`, `--expert-cache`, `--resident-budget-gib`.
 
     **Edge0 hardware notes**
 
@@ -163,8 +162,8 @@ envs:
   type: string
   editable: true
   applyOnChange: true
-  default: --vram-reserve-mib 1024 --max-context 262144
-  description: Extra options appended to the pack model.json args (the engine flags). Leaves 1 GiB VRAM free on the 23 GiB hami cap. --max-context sets the context window, 262144, the model's native 256K as declared in the pack's own model.json. Resident KV is bounded by --kv-resident, so raising --max-context does not raise VRAM use, only pinned host RAM, about 1.5 GiB per doubling. Editable flags such as --expert-cache, --resident-budget-gib, --prefill, --kv-resident, --pool-workers, --spec, --mtp-q4. Saving relaunches the engine without re-downloading weights.
+  default: --vram-reserve-mib 1024 --context 262144
+  description: Extra options appended to the pack model.json args (the engine flags). Leaves 1 GiB VRAM free on the 23 GiB hami cap. --context sets the context window, 262144, the model's native 256K as declared in the pack's own model.json. Use --context rather than --max-context for this value, because llm-init reads the number it publishes on the model card from --context only. Resident KV is bounded by --kv-resident, so raising --context does not raise VRAM use, only pinned host RAM, about 1.5 GiB per doubling. Editable flags such as --expert-cache, --resident-budget-gib, --prefill, --kv-resident, --pool-workers, --spec, --mtp-q4. Saving relaunches the engine without re-downloading weights.
   regex: '^(?=[ -~]{0,1024}$)[ ]*(?:--[a-z0-9][a-z0-9-]*(?:=?-?[A-Za-z0-9._:,/+@%][A-Za-z0-9._:,/+@%-]*)?(?:[ ]+(?:--[a-z0-9][a-z0-9-]*(?:=?-?[A-Za-z0-9._:,/+@%][A-Za-z0-9._:,/+@%-]*)?|-?[A-Za-z0-9._:,/+@%][A-Za-z0-9._:,/+@%-]*))*)?[ ]*$'
 - envName: LOG_LEVEL
   required: true
