@@ -1,42 +1,48 @@
 metadata:
-  title: Base du moteur llama.cpp
-  description: Base générique du moteur llama.cpp. Choisir n'importe quel modèle GGUF à l'installation, via des variables d'environnement
+  description: "Base générique du moteur llama.cpp. Choisissez n'importe quel modèle GGUF à l'installation via env. llm-init et le moteur d’inférence partagent l’état d’exécution via Common et peuvent fonctionner sur des nœuds différents."
+  title: llama.cpp Engine Base
 
 spec:
   upgradeDescription: |
-    `MODEL_MODE` propose désormais Rerank pour classer les documents par pertinence.
+    **1.2.51**
 
-    La console de modèles (llm-init) passe de v1.5.0 à v1.7.29. La mise à niveau copie les paramètres et l’état d’exécution de la console dans `appCommon/llm-init-run/<release>`. Les modèles téléchargés restent dans `appCommon/huggingface`.
+    - Olares 1.12.7 ou version ultérieure est requis. Pour les nouvelles instances, vous pouvez désormais choisir une carte graphique dédiée AMD ou Intel en plus des cartes NVIDIA.
+    - La mise à jour du modèle de déploiement conserve la version et les réglages des instances existantes. Les nouvelles instances partagent les fichiers du modèle, mais enregistrent leurs réglages séparément dans Common. Les réglages de l’ancien dossier Cache ne sont pas importés automatiquement.
+    - Le moteur et la console de gestion des modèles fonctionnent désormais sans privilèges root.
+
+    **1.2.43**
+
+    - Choisissez Rerank dans `MODEL_MODE` pour classer les documents par pertinence. Après une modification de `ENGINE_ARGS`, la console actualise automatiquement la capacité du moteur et les limites applicables aux requêtes.
 
   fullDescription: |
     **NOTE IMPORTANTE**  
-    Cette application est un modèle et ne peut pas être utilisée seule. Pour l'utiliser, définissez les variables d'environnement ci-dessous afin de connecter un modèle précis.
+    Cette app est un modèle et ne peut pas être utilisée seule. Pour l'utiliser, définissez les variables d'environnement ci-dessous pour connecter un modèle spécifique.
 
-    **Guide des variables d'environnement**
-    - `MODEL_SOURCE` : `hf://<repo> --include <file>.gguf`. Source de téléchargement du modèle. Pour les fichiers découpés, n'incluez que la première partie. Pour les modèles vision-langage, ajoutez le projecteur avec une virgule, par exemple `hf://<repo> --include model.gguf,hf://<repo> --include mmproj-F16.gguf`.
-    - `MODEL_NAME` : `owner/repo:quant`. Nom du modèle au format `owner/repo:quant`, par exemple `unsloth/Qwen3.5-2B-GGUF:UD-Q4_K_XL`. Ce nom sert aussi d'alias OpenAI.
+    **Guide de configuration des variables d'environnement**
+    - `MODEL_SOURCE` : `hf://<repo> --include <file>.gguf`. Source pour télécharger votre modèle. Pour les fichiers fractionnés, n'incluez que la première partie ; pour les modèles vision-langage, ajoutez le projecteur avec une virgule, ex. `hf://<repo> --include model.gguf,hf://<repo> --include mmproj-F16.gguf`.
+    - `MODEL_NAME` : `owner/repo:quant`. Nom de votre modèle au format `owner/repo:quant`, ex. `unsloth/Qwen3.5-2B-GGUF:UD-Q4_K_XL`. Aussi utilisé comme alias OpenAI.
     - `MODEL_MODE` : `chat`, `embedding` ou `rerank`. Si vous choisissez embedding, le chart ajoute `--embedding` automatiquement. Pour `rerank`, utilisez un modèle de reclassement et ajoutez `--reranking` à `ENGINE_ARGS`.
-    - `MODEL_SUPPORTS` : options de capacité du modèle (Vision / Tools / Thinking / None). Indiquez ce que votre modèle prend en charge. Ce champ est obligatoire.
-    - `ENGINE_ARGS` : `-c 8192 -ngl all -fa on`. Options llama.cpp supplémentaires, comme `-c 8192 -ngl all -fa on`. Pour utiliser tout le GPU, ajoutez `-ngl all`. Vous pouvez aussi utiliser des valeurs comme `LLAMA_ARG_*=val`.
-    - `LOG_LEVEL` : `debug`, `info`, `warn` ou `error`. Niveau de journal. Choisissez `debug`, `info`, `warn` ou `error`.
-    - `LLAMACPP_REQUIRED_GPU_MEMORY` : `8Gi`, `8192` ou `8192Mi`. Mémoire nécessaire au modèle. Les valeurs comme `8Gi`, `8192` ou `8192Mi` sont acceptées. Sur NVIDIA, cela définit `nvidia.com/gpumem` en Mio ; sur Spark, cela définit la mémoire du pod.
+    - `MODEL_SUPPORTS` : Capacités du modèle (Vision / Tools / Thinking / None). Choisissez ce que votre modèle prend en charge. Obligatoire.
+    - `ENGINE_ARGS` : `-c 8192 -ngl all -fa on`. Options llama.cpp supplémentaires, comme `-c 8192 -ngl all -fa on`. Pour utiliser pleinement le GPU, ajoutez `-ngl all`. Aussi des valeurs comme `LLAMA_ARG_*=val`.
+    - `LOG_LEVEL` : `debug`, `info`, `warn` ou `error`. Niveau de log : choisissez parmi `debug`, `info`, `warn` ou `error`.
+    - `LLAMACPP_REQUIRED_GPU_MEMORY` : `8Gi`, `8192` ou `8192Mi`. Mémoire modèle nécessaire. Accepte des valeurs comme `8Gi`, `8192` ou `8192Mi`. Sur NVIDIA, définit `nvidia.com/gpumem` en MiB ; sur Spark, la mémoire du pod ; sur `amd-gpu` et `intel-gpu`, déclare le quota de VRAM discrète via l'annotation de pod `gpu.bytetrade.io/required-gpu-memory`.
 
     **Fonctionnement**
-    D'abord, `llm-init` télécharge le modèle et le prépare. Ensuite, `llama.cpp` commence à le servir lorsqu'il est prêt. Ces deux parties s'exécutent séparément, mais partagent les fichiers et les informations de progression.
+    D'abord, `llm-init` télécharge votre modèle et le prépare, puis `llama.cpp` commence à servir le modèle quand il est prêt. Les deux parties tournent séparément mais partagent fichiers et infos de progression.
 
-    **Composants**
-    - **llama.cpp** : exécute le modèle et répond aux requêtes d'API (port 8081)
-    - **llm-init** : télécharge le modèle, affiche la progression et fournit l'API OpenAI sur le port 8090, relayée vers `llamacpp`
+    **Stack**
+    - **llama.cpp** : Exécute le modèle et sert les requêtes API (port 8081)
+    - **llm-init** : Télécharge le modèle, affiche la progression et fournit l'API OpenAI sur le port 8090, en proxy vers `llamacpp`.
 
-    **Modes d'accélération**
-    | Mode           | Appareil          | Détails                                                            |
+    **Modes accélérateur**
+    | Mode           | Périphérique      | Détails                                                            |
     |----------------|-------------------|---------------------------------------------------------------------|
-    | `nvidia`       | GPU (CUDA)        | Définir `LLAMACPP_REQUIRED_GPU_MEMORY` ; utiliser `-ngl all` pour tout le GPU |
-    | `nvidia-gb10`  | GPU (Spark)       | Comme ci-dessus, mais la mémoire est gérée par le pod              |
+    | `nvidia`       | GPU (CUDA)        | Définir `LLAMACPP_REQUIRED_GPU_MEMORY` ; utiliser `-ngl all` pour GPU complet |
+    | `nvidia-gb10`  | GPU (Spark)       | Comme ci-dessus, mais la mémoire est gérée par le pod                 |
 
     **Stockage des modèles**
-    Tous les fichiers de modèle sont stockés dans un dossier partagé à `appCommon/huggingface`, monté en `/cache/hf/hub`. Les applications comparables utilisent cet emplacement pour les modèles.
+    Tous les fichiers modèle sont stockés dans le dossier partagé `appCommon/huggingface`, monté comme `/cache/hf/hub`. Des apps similaires utilisent cet emplacement pour les modèles.
 
-    **Conseils sur les ressources**
-    - Le CPU, la RAM et le GPU se configurent automatiquement d'après le chart ; les réglages de disque sont fixes.
-    - Pour utiliser le GPU, définissez `-ngl all` dans `ENGINE_ARGS`. Utilisez `-ngl all` pour déporter tout le calcul sur le GPU.
+    **Conseils ressources**
+    - CPU, RAM et GPU s'autoconfigurent selon le chart ; les réglages disque sont fixes.
+    - Pour utiliser le GPU, définissez `-ngl all` dans `ENGINE_ARGS`. Utilisez `-ngl all` pour un offload GPU complet.
