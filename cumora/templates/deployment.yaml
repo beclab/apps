@@ -1,0 +1,276 @@
+{{- $cumoraDomainENV := split "," (.Values.domain.cumora | default "") -}}
+{{- $cumoraDomain := index $cumoraDomainENV "_0" -}}
+{{- $publicOrigin := printf "https://%s" $cumoraDomain -}}
+{{- $image := "docker.io/beclab/harveyff-cumora-server:v0.21.1" -}}
+{{- $secretName := printf "%s-secrets" .Release.Name -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  namespace: "{{ .Release.Namespace }}"
+  labels:
+    app: cumora
+spec:
+  replicas: {{ .Values.workloads.cumora.replicaCount }}
+  selector:
+    matchLabels:
+      app: cumora
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: cumora
+      annotations:
+        checksum/codex: {{ include (print $.Template.BasePath "/codex.yaml") . | sha256sum }}
+        checksum/secrets: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+      initContainers:
+        - name: wait-for-postgres
+          image: docker.io/beclab/wait-for:0.1.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          args:
+            - '-it'
+            - '{{ .Values.postgres.host }}:{{ .Values.postgres.port | default "5432" }}'
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+        - name: wait-for-redis
+          image: docker.io/beclab/wait-for:0.1.0
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          args:
+            - '-it'
+            - '{{ .Values.redis.host }}:{{ .Values.redis.port | default "6379" }}'
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+        - name: migrate
+          image: {{ $image }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["npm", "run", "migrate"]
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: REDIS_URL
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: OPENAI_API_KEY
+            - name: AGENT_RUNTIME_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: AGENT_RUNTIME_SECRET
+          resources:
+            requests:
+              cpu: 50m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+      containers:
+        - name: cumora
+          image: {{ $image }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 5181
+              protocol: TCP
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: PORT
+              value: "5181"
+            - name: IDLE_INTERVAL_MS
+              value: "0"
+            - name: CUMORA_PUBLIC_ORIGIN
+              value: {{ $publicOrigin | quote }}
+            - name: PUBLIC_HOST
+              value: {{ $publicOrigin | quote }}
+            - name: CUMORA_AUTH_DONE_URL
+              value: {{ printf "%s/auth" $publicOrigin | quote }}
+            - name: CUMORA_AUTH_RETURN_ALLOWLIST
+              value: {{ printf "%s/,%s/auth" $publicOrigin $publicOrigin | quote }}
+            - name: CUMORA_INVITE_BASE_URL
+              value: {{ $publicOrigin | quote }}
+            - name: AGENT_RUNTIME_SERVER_URL
+              value: "http://cumora-svc.{{ .Release.Namespace }}.svc.cluster.local:5181/runtime"
+            - name: CUMORA_ADMIN_EMAILS
+              value: {{ (.Values.olaresEnv.CUMORA_ADMIN_EMAILS | default "") | quote }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: REDIS_URL
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: OPENAI_API_KEY
+            - name: AGENT_RUNTIME_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: AGENT_RUNTIME_SECRET
+            - name: GOOGLE_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: GOOGLE_CLIENT_ID
+            - name: GOOGLE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: GOOGLE_CLIENT_SECRET
+            - name: GITHUB_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: GITHUB_CLIENT_ID
+            - name: GITHUB_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: GITHUB_CLIENT_SECRET
+            - name: CUMORA_BOOTSTRAP_EMAIL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: CUMORA_BOOTSTRAP_EMAIL
+            - name: CUMORA_BOOTSTRAP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: CUMORA_BOOTSTRAP_PASSWORD
+            - name: CUMORA_ALLOW_SIGNUP
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: CUMORA_ALLOW_SIGNUP
+            - name: CUMORA_PASSWORD_LOGIN
+              value: "true"
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /api/livez
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          volumeMounts:
+            - name: app-data
+              mountPath: /app/server/uploads
+              subPath: uploads
+        - name: codex-gateway
+          image: docker.io/library/nginx:1.30.9-alpine@sha256:f4d899d80aace5e118306956588eb256be0a1bcac97058d98e4788cd1c9082d5
+          command: ["nginx", "-g", "daemon off;"]
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: codex
+              containerPort: 5182
+          readinessProbe:
+            tcpSocket:
+              port: codex
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: codex-config
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+              readOnly: true
+      volumes:
+        - name: codex-config
+          configMap:
+            name: cumora-codex
+        - name: app-data
+          hostPath:
+            path: "{{ .Values.userspace.appData }}"
+            type: DirectoryOrCreate
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cumora-svc
+  namespace: "{{ .Release.Namespace }}"
+  labels:
+    app: cumora
+spec:
+  type: ClusterIP
+  selector:
+    app: cumora
+  ports:
+    - name: http
+      protocol: TCP
+      port: 5181
+      targetPort: http
