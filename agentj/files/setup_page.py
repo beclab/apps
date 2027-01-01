@@ -1,9 +1,9 @@
 """Agent J on Olares — the setup page behind the app's entrance (stdlib only).
 
 The entrance is `authLevel: private`: Olares has already signed the owner in before a request reaches this port. The
-page shows where the install stands, takes the seat setup code (ajt_…, or ajh_… issued by another Agent J host when a
+page shows where the install stands, takes the seat setup code (ajt_…, or ajj_… / ajh_… issued by another Agent J host when a
 seat moves — P547) or installation code (AJI-…) once, binds this
-computer with `agentj login`, and then tells the owner how to add the phone from the account page. A setup code goes to
+computer with `agentj login`, and then tells the owner how to add the phone from the account dashboard. A setup code goes to
 `agentj login --seat -` on stdin and never touches the disk; an installation code (the CLI only reads it from a file) is
 written 0600 inside Agent J's state directory, which the fenced Agent cannot see, and deleted at once. Neither is logged,
 echoed or kept. A code is taken only while no seat is bound — and while unbound the supervisor (entry.sh) keeps
@@ -25,7 +25,7 @@ OLA = os.path.join(HOME, ".agentj-olares")
 STATE = os.environ.get("AGENTJ_STATE_DIR") or os.path.join(HOME, ".local/state/agentj")
 PORT = int(os.environ.get("AGENTJ_SETUP_PORT", "8080"))
 ACCOUNT_URL = os.environ.get("AGENTJ_ACCOUNT_URL", "https://agentj.app/account")
-CODE = re.compile(r"AJI-[a-f0-9]{32}|aj[th]_[A-Za-z0-9_-]{43}")
+CODE = re.compile(r"AJI-[a-f0-9]{32}|aj[th]_[A-Za-z0-9_-]{43}|ajj_[A-Za-z0-9_-]{90}")
 LOCK = threading.Lock()
 _cache: dict = {"t": 0.0, "v": None}
 
@@ -124,7 +124,7 @@ def login(body: dict) -> dict:
     name = body.get("name") if isinstance(body.get("name"), str) else ""
     name = name.strip()[:32]
     named = ["--name", name] if name else []
-    if code.startswith(("ajt_", "ajh_")):
+    if code.startswith(("ajt_", "ajh_", "ajj_")):
         rc, out = _run(["agentj", "login", "--seat", "-"] + named, 90, stdin=code + "\n")
     else:
         d = os.path.join(STATE, "olares-setup")
@@ -173,19 +173,19 @@ button:disabled{opacity:.5}.msg{white-space:pre-wrap;margin-top:10px;font-size:1
 </main><script>
 const zh=(new URLSearchParams(location.search).get('lang')||navigator.language||'').toLowerCase().startsWith('zh');
 const T=zh?{terminal:'网页终端',terminal_hint:'在 Agent J 自己的容器中查看状态和后台任务。打开后由 Olares 验证你的登录。',terminal_open:'打开网页终端',sub:'在你的 Olares 上运行的 Agent J：用手机指挥这台机器上的 AI Agent。',s1:'安装 Agent J',s2:'绑定你的席位',
-s2h:'在下方账户页的空席位卡上点「复制安装提示词」。整段粘贴就行，不用挑出代码；设置码不会显示或保存。',
+s2h:'在下方账号后台的空席位卡上点「复制安装提示词」。整段粘贴就行，不用挑出代码；设置码不会显示或保存。',
 placeholder:'把复制的整段安装提示粘贴到这里',guide1:'① 空席位卡 → 复制安装提示词',guide2:'② 整段粘贴到下方 → 绑定',buyh:'还没有席位？先注册并购买一个，再回来粘贴。',buy:'购买席位',nameh:'给这个 Agent 起个名字（可不填）',go:'绑定',s3:'添加手机遥控器',foot:'这个页面只在你的 Olares 登录后可见。设置码只用一次，用完即删。',
 ph:{starting:'正在启动…','error-image':'应用镜像不完整，已停止（请重新安装或联系我们）',ready:'已安装',serving:'已安装，正在运行'},
 pair:a=>`<ol><li>手机打开 <a href="${a}" target="_blank" rel="noopener">${a}</a> 登录</li><li>找到这台 Agent J 主机「${N}」的席位卡，点「添加遥控器」</li><li>用通行密钥确认，按页面提示完成</li></ol>`,
 paired:'手机已配对 ✓ 现在可以在手机上和 Agent 说话了。',model:m=>`模型：Olares Router 上的 ${m}（OpenCode）`,
-no_code:'没找到设置码：请粘贴 ajt_、ajh_ 或 AJI- 开头的码，或整段安装提示词。',already_bound:'这台 Olares 已经绑定了席位。要换席位，先在 Agent J Terminal 里运行 agentj unlink。',not_ready:'Agent J 还没准备好，请稍等再试。',wait:'正在绑定…',bound:'已绑定'}
+no_code:'没找到设置码：请粘贴 ajt_、ajh_、ajj_ 或 AJI- 开头的码，或整段安装提示词。',already_bound:'这台 Olares 已经绑定了席位。要换席位，先在 Agent J Terminal 里运行 agentj unlink。',not_ready:'Agent J 还没准备好，请稍等再试。',wait:'正在绑定…',bound:'已绑定'}
 :{terminal:'Web terminal',terminal_hint:'View status and background tasks inside Agent J’s own container. Olares verifies your sign-in when you open it.',terminal_open:'Open web terminal',sub:'Agent J on your Olares: direct the AI agent on this machine from your phone.',s1:'Install Agent J',s2:'Bind your seat',
-s2h:'On the account page below, press “Copy installation prompt” on an empty seat card. Paste the entire prompt here; no need to pick out the code. The setup code is never shown or kept.',
+s2h:'On the account dashboard below, press “Copy installation prompt” on an empty seat card. Paste the entire prompt here; no need to pick out the code. The setup code is never shown or kept.',
 placeholder:'Paste the entire copied installation prompt here',guide1:'1. Empty seat card → Copy installation prompt',guide2:'2. Paste all of it below → Bind',buyh:'No seat yet? Register and buy one, then come back to paste.',buy:'Buy a seat',nameh:'Name this Agent (optional)',go:'Bind',s3:'Add your phone as a remote',foot:'Only visible after you sign in to your Olares. The code is used once and deleted.',
 ph:{starting:'Starting…','error-image':'The app image is incomplete; stopped (reinstall, or contact us)',ready:'Installed',serving:'Installed and running'},
 pair:a=>`<ol><li>On your phone open <a href="${a}" target="_blank" rel="noopener">${a}</a> and sign in</li><li>On the seat card of “${N}” choose Add a remote</li><li>Confirm with your passkey and follow the page</li></ol>`,
 paired:'Phone paired ✓ You can talk to the Agent from your phone now.',model:m=>`Model: ${m} on Olares Router (OpenCode)`,
-no_code:'No setup code found: paste the code starting with ajt_, ajh_ or AJI-, or the whole installation prompt.',already_bound:'This Olares is already bound to a seat. To change it, run agentj unlink in Agent J Terminal first.',not_ready:'Agent J is not ready yet; try again in a moment.',wait:'Binding…',bound:'Bound'};
+no_code:'No setup code found: paste the code starting with ajt_, ajh_, ajj_ or AJI-, or the whole installation prompt.',already_bound:'This Olares is already bound to a seat. To change it, run agentj unlink in Agent J Terminal first.',not_ready:'Agent J is not ready yet; try again in a moment.',wait:'Binding…',bound:'Bound'};
 let N='';const $=i=>document.getElementById(i);
 document.documentElement.lang=zh?'zh-CN':'en';
 document.querySelectorAll('[data-t]').forEach(e=>e.textContent=T[e.dataset.t]);
