@@ -23,27 +23,72 @@ spec:
       labels:
         {{- include "opentodo.labels" . | nindent 8 }}
     spec:
-      securityContext:
-        fsGroup: 65532
       initContainers:
-        - name: fix-permissions
-          image: "docker.io/beclab/aboveos-busybox:1.37.0"
-          imagePullPolicy: IfNotPresent
-          command:
-            - sh
-            - -c
+        - name: export-data
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          securityContext:
+            runAsUser: 65532
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["/bin/sh", "-ec"]
           args:
             - |
-              mkdir -p /data
-              chown -R 65532:65532 /data
-              chmod -R 775 /data
+              if [ -f /output/active/.migration-complete ]; then exit 0; fi
+              # Use the previous non-root UID to read private attachments.
+              cd /legacy
+              umask 027
+              tar -cf /transfer/data.tar --exclude=./opentodo.lock --exclude=./opentodo-jobs.lock .
+          volumeMounts:
+            - name: legacy
+              mountPath: /legacy
+              readOnly: true
+            - name: data
+              mountPath: /output
+              readOnly: true
+            - name: transfer
+              mountPath: /transfer
+        - name: migrate-data
+          image: docker.io/beclab/aboveos-busybox:1.37.0
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              cd /output
+              if [ -f active/.migration-complete ]; then exit 0; fi
+              # Olares may pre-create empty subPaths. Never replace populated ones.
+              if [ -d active ]; then
+                rmdir active
+              fi
+              umask 027
+              rm -rf .staging
+              mkdir .staging
+              tar -xf /transfer/data.tar -C .staging
+              touch .staging/.migration-complete
+              mv .staging active
+              rm -f /transfer/data.tar
           volumeMounts:
             - name: data
-              mountPath: /data
-          securityContext:
-            runAsUser: 0
+              mountPath: /output
+            - name: transfer
+              mountPath: /transfer
       containers:
         - name: opentodo
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
@@ -68,6 +113,7 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+              subPath: active
             - name: tmp
               mountPath: /tmp
           startupProbe:
@@ -100,9 +146,15 @@ spec:
               memory: {{ .Values.resources.limits.memory }}
       restartPolicy: Always
       volumes:
+        - name: transfer
+          emptyDir: {}
+        - name: legacy
+          hostPath:
+            type: DirectoryOrCreate
+            path: '{{ .Values.userspace.appData }}/data'
         - name: data
           hostPath:
-            path: '{{ .Values.userspace.appData }}/data'
+            path: '{{ .Values.userspace.appData }}/data-uid1000'
             type: DirectoryOrCreate
         - name: tmp
           emptyDir: {}
