@@ -205,6 +205,7 @@ stringData:
   NEODB_MEDIA_URL: "/m/"
   NEODB_VENV: "/neodb-venv"
   TAKAHE_ENVIRONMENT: "production"
+  TAKAHE_STREAMING_ENABLED: "true"
   TAKAHE_SECRET_KEY: {{ .Values.appSecret | quote }}
   TAKAHE_MAIN_DOMAIN: {{ $appDomain | quote }}
   TAKAHE_DATABASE_SERVER: "postgres://{{ .Values.postgres.username }}:{{ .Values.postgres.password }}@{{ .Values.postgres.host }}:{{ .Values.postgres.port }}/{{ index .Values.postgres.databases "takahe" | default "takahe" }}"
@@ -240,7 +241,14 @@ spec:
       securityContext:
         fsGroup: 1000
       initContainers:
-        - name: fix-permissions
+        - name: create-dirs
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "{{ .Values.image.busybox.repository }}:{{ .Values.image.busybox.tag }}"
           imagePullPolicy: {{ .Values.image.busybox.pullPolicy | default "IfNotPresent" }}
           command:
@@ -249,14 +257,115 @@ spec:
           args:
             - |
               mkdir -p /data/m /data/media /data/cache /data/root /data/typesense
-              chown -R 1000:1000 /data
-              chmod -R 775 /data
           volumeMounts:
             - name: neodb-data
               mountPath: /data
+        - name: migrate-search
           securityContext:
-            runAsUser: 0
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: docker.io/beclab/python:3.12.12-alpine3.22
+          command:
+            - python3
+            - -u
+            - -c
+            - |
+              """Copy a stopped application's readable legacy store once. Never modify the source."""
+              import hashlib
+              import os
+              import shutil
+              import stat
+              from pathlib import Path
+
+              root = Path("/next")
+              source = Path("/legacy")
+              target = root / "store"
+              stage = root / "pending"
+              marker = ".olares-copy-complete-v1"
+              os.umask(0o077)
+              if os.getuid() != 1000:
+                  raise RuntimeError("Expected application user")
+              if target.is_symlink():
+                  raise RuntimeError("Unexpected data link")
+              if (target / marker).is_file() and not (target / marker).is_symlink():
+                  print("Using existing store")
+                  raise SystemExit(0)
+              if target.exists() and (not target.is_dir() or any(target.iterdir())):
+                  raise RuntimeError("Unrecognized destination; retaining both stores")
+              if stage.is_symlink():
+                  raise RuntimeError("Unexpected staging link")
+              if stage.exists():
+                  if stage.stat().st_uid != os.getuid():
+                      raise RuntimeError("Invalid staging owner")
+                  shutil.rmtree(stage)
+
+              def files(folder):
+                  for path in folder.iterdir():
+                      kind = path.lstat().st_mode
+                      if stat.S_ISDIR(kind):
+                          yield path.relative_to(source), None
+                          yield from files(path)
+                      elif stat.S_ISREG(kind):
+                          s = path.stat()
+                          yield path.relative_to(source), (s.st_size, s.st_mtime_ns, s.st_ino)
+                      else:
+                          raise RuntimeError("Unsupported file type in old store")
+
+              def digest(path):
+                  with path.open("rb") as stream:
+                      return hashlib.file_digest(stream, "sha256").digest()
+
+              before = dict(files(source))
+              if Path(marker) in before:
+                  raise RuntimeError("Unexpected reserved marker in old store")
+              needed = sum(info[0] for info in before.values() if info)
+              if needed + 16*1024**2 > shutil.disk_usage(root).free:
+                  raise RuntimeError("Not enough space for the legacy data")
+              stage.mkdir()
+              for name, info in before.items():
+                  path = source / name
+                  new = stage / name
+                  if info is None:
+                      new.mkdir()
+                      continue
+                  with path.open("rb") as src, new.open("xb") as dst:
+                      shutil.copyfileobj(src, dst, 1024*1024)
+                      dst.flush()
+                      os.fsync(dst.fileno())
+                  if digest(path) != digest(new):
+                      raise RuntimeError("Copy verification failed")
+                  os.utime(new, ns=(info[1], info[1]))
+              if before != dict(files(source)):
+                  raise RuntimeError("Source changed during migration")
+              with (stage / marker).open("x") as ready:
+                  ready.write("copied-v1\n")
+                  ready.flush()
+                  os.fsync(ready.fileno())
+              os.replace(stage, target)
+              print("Verified old files", sum(1 for info in before.values() if info), "bytes", needed)
+
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          volumeMounts:
+            - name: neodb-data
+              mountPath: /legacy
+              subPath: typesense
+              readOnly: true
+            - name: search-private
+              mountPath: /next
         - name: migration
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "{{ .Values.image.neodb.repository }}:{{ .Values.image.neodb.tag }}"
           imagePullPolicy: {{ .Values.image.neodb.pullPolicy | default "IfNotPresent" }}
           envFrom:
@@ -287,6 +396,13 @@ spec:
               subPath: media
       containers:
         - name: neodb-nginx
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "{{ .Values.image.neodb.repository }}:{{ .Values.image.neodb.tag }}"
           imagePullPolicy: {{ .Values.image.neodb.pullPolicy | default "IfNotPresent" }}
           command:
@@ -295,7 +411,7 @@ spec:
           args:
             - |
               mkdir -p /var/lib/nginx/body /var/lib/nginx/fastcgi /var/lib/nginx/proxy /var/lib/nginx/scgi /var/lib/nginx/uwsgi /run /var/log/nginx
-              envsubst '${NEODB_WEB_SERVER} ${NEODB_API_SERVER} ${NEODB_MCP_SERVER} ${TAKAHE_WEB_SERVER}' < $NGINX_CONF > /etc/nginx/conf.d/neodb.conf
+              envsubst '${NEODB_WEB_SERVER} ${NEODB_API_SERVER} ${NEODB_MCP_SERVER} ${TAKAHE_WEB_SERVER} ${TAKAHE_STREAMING_SERVER}' < $NGINX_CONF > /etc/nginx/conf.d/neodb.conf
               exec nginx -g 'daemon off;'
           env:
             - name: NEODB_WEB_SERVER
@@ -304,6 +420,8 @@ spec:
               value: "127.0.0.1:8001"
             - name: TAKAHE_WEB_SERVER
               value: "127.0.0.1:8002"
+            - name: TAKAHE_STREAMING_SERVER
+              value: "127.0.0.1:8003"
             - name: NGINX_CONF
               value: "/neodb/misc/nginx.conf.d/neodb.conf"
           ports:
@@ -337,6 +455,13 @@ spec:
             {{- toYaml .Values.resources.nginx | nindent 12 }}
 
         - name: neodb-web
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "{{ .Values.image.neodb.repository }}:{{ .Values.image.neodb.tag }}"
           imagePullPolicy: {{ .Values.image.neodb.pullPolicy | default "IfNotPresent" }}
           envFrom:
@@ -367,7 +492,32 @@ spec:
           resources:
             {{- toYaml .Values.resources.web | nindent 12 }}
 
+        - name: takahe-streaming
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          image: "{{ .Values.image.neodb.repository }}:{{ .Values.image.neodb.tag }}"
+          imagePullPolicy: {{ .Values.image.neodb.pullPolicy | default "IfNotPresent" }}
+          command: ["/neodb-venv/bin/uvicorn"]
+          args: ["takahe.asgi:application", "--app-dir", "/takahe", "--host", "127.0.0.1", "--port", "8003"]
+          envFrom:
+            - secretRef:
+                name: neodb-env
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {cpu: 500m, memory: 512Mi}
         - name: takahe-web
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "{{ .Values.image.neodb.repository }}:{{ .Values.image.neodb.tag }}"
           imagePullPolicy: {{ .Values.image.neodb.pullPolicy | default "IfNotPresent" }}
           envFrom:
@@ -401,6 +551,13 @@ spec:
             {{- toYaml .Values.resources.takahe | nindent 12 }}
 
         - name: neodb-worker
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "{{ .Values.image.neodb.repository }}:{{ .Values.image.neodb.tag }}"
           imagePullPolicy: {{ .Values.image.neodb.pullPolicy | default "IfNotPresent" }}
           envFrom:
@@ -433,6 +590,13 @@ spec:
             {{- toYaml .Values.resources.worker | nindent 12 }}
 
         - name: takahe-stator
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "{{ .Values.image.neodb.repository }}:{{ .Values.image.neodb.tag }}"
           imagePullPolicy: {{ .Values.image.neodb.pullPolicy | default "IfNotPresent" }}
           envFrom:
@@ -455,6 +619,13 @@ spec:
             {{- toYaml .Values.resources.stator | nindent 12 }}
 
         - name: typesense
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           image: "{{ .Values.image.typesense.repository }}:{{ .Values.image.typesense.tag }}"
           imagePullPolicy: {{ .Values.image.typesense.pullPolicy | default "IfNotPresent" }}
           command:
@@ -468,15 +639,26 @@ spec:
             - name: typesense
               containerPort: 8108
               protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8108
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
           volumeMounts:
-            - name: neodb-data
+            - name: search-private
               mountPath: /data
-              subPath: typesense
+              subPath: store
           resources:
             {{- toYaml .Values.resources.typesense | nindent 12 }}
 
       restartPolicy: Always
       volumes:
+        - name: search-private
+          hostPath:
+            type: DirectoryOrCreate
+            path: '{{ .Values.userspace.appData }}/rootless-search'
         - name: nginx-conf
           emptyDir: {}
         - name: nginx-sites
